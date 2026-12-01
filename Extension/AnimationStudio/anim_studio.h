@@ -244,6 +244,7 @@ void game_loading_state(bool game_loading) noexcept;
 // ---- commands from the overlay -------------------------------------------------------------------
 void request_open(bool open);         // asks the client tick to open or close the studio
 void request_close();                 // closes, or asks first when there are unsaved changes
+bool discard_changes(std::string& message); // restore the last save/open and stay in the editor; writes no files
 enum class CloseAnswer { save, discard, cancel };
 void answer_close(CloseAnswer answer);
 void advance(float seconds);          // playback, by the render frame's time

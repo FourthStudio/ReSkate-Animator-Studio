@@ -1,4 +1,5 @@
 #include "anim_studio.h"
+#include "editor_document.h"
 #include "playlist_management.h"
 #include "native_modifier_selection.h"
 #include "stance_copy.h"
@@ -317,12 +318,6 @@ struct Snapshot {
     ModifierBindings modifiers;
     PlaylistMode normal_mode{PlaylistMode::fixed};
 };
-struct History {
-    std::vector<Track> tracks;
-    float start{}, end{-1};
-    std::optional<float> catch_at; // CATCH, as it was
-    std::optional<float> crossfade; // THIS TRICK, as it was
-};
 // The playlists (presets/playlists.json, read_playlists): any number, one on at a time.
 struct NamedPlaylist {
     std::string name;
@@ -339,7 +334,7 @@ struct Playlists {
     }
     NamedPlaylist* named(const std::string& name) { return const_cast<NamedPlaylist*>(std::as_const(*this).named(name)); }
 };
-struct State {
+struct State : EditorDocument {
     TemporaryPlayback test_playback;
     PlaylistEditHistory playlist_history;
     std::uint64_t library_request{};
@@ -352,32 +347,21 @@ struct State {
     PlaylistMode normal_mode{PlaylistMode::fixed};
     bool modifier_read{};
     std::mutex mutex;
-    // Document.
-    std::shared_ptr<const Clip> clip;
     // The casual stance shown until a trick is picked: the end of the game's mid ollie, standing on the board.
     std::shared_ptr<const Clip> idle_clip;
     bool idle_read{};
-    Animation edits;
-    std::string saved_as; // the library name it was loaded from or saved to
-    bool dirty{};
     bool previewing{}; // open to watch only (preview_saved)
     // The trick open to watch is locked by its creator: its keys are not handed to the screen (View::tracks) and nothing is
     // copied from it while it is open.
     bool open_locked{};
     // What was open when a preview started (the trick, its changes, its undo and redo), put back when the preview ends.
-    struct Kept {
-        std::shared_ptr<const Clip> clip;
-        Animation edits;
-        std::deque<History> undo, redo;
-        std::string saved_as;
+    struct Kept : EditorDocument {
         float time{};
-        bool dirty{};
     };
     std::optional<Kept> kept;
     std::shared_ptr<const Clip> peek_clip;          // a trick looked at from TRICKS (peek_game_trick)
     std::shared_ptr<const Animation> peek_edits;
     double peek_since{-1};
-    std::deque<History> undo, redo;
     std::vector<std::pair<std::uint16_t, Offset>> clipboard;
     // Playback.
     float time{};
@@ -8117,6 +8101,34 @@ float frame_time(float seconds) { return std::round(seconds * 30.0f) / 30.0f; }
 float key_time_locked(const State& s) { return std::min(frame_time(s.time), duration_locked(s)); }
 namespace { void write_pack_drafts_locked(State& s); } // with the packs, below
 namespace { void end_preview_locked(State& s); } // below
+namespace {
+bool discard_changes_locked(State& s, std::string& message) {
+    if (s.previewing || !s.clip || s.clip->empty()) {
+        message = "Open a trick to edit before discarding changes.";
+        return false;
+    }
+    if (!s.discard_changes()) {
+        message = "Could not restore this trick's saved state. Your changes are still open.";
+        s.status = message;
+        return false;
+    }
+    s.playing = false;
+    s.play_after = -1;
+    s.confirm_close = false;
+    s.loop_offer.reset();
+    s.time = std::clamp(s.time, 0.0f, s.clip->duration());
+    ++s.clip_serial; // the overlay lets go of selections and drags referring to discarded keys
+    message = s.saved_as.empty() ? "Changes discarded: back to the trick as opened." : "Changes discarded: back to the last save.";
+    s.status = message;
+    publish_locked(s);
+    return true;
+}
+}
+bool discard_changes(std::string& message) {
+    auto& s = state();
+    std::lock_guard lock(s.mutex);
+    return discard_changes_locked(s, message);
+}
 void request_close() {
     auto& s = state();
     std::lock_guard lock(s.mutex);
@@ -8152,7 +8164,10 @@ void answer_close(CloseAnswer answer) {
         try { write_pack_drafts_locked(s); }
         catch (const std::exception& e) { s.status = e.what(); publish_locked(s); return; }
     }
-    if (answer == CloseAnswer::discard) s.pack_drafts.clear();
+    if (answer == CloseAnswer::discard) {
+        if (s.dirty && !discard_changes_locked(s, message)) return;
+        s.pack_drafts.clear();
+    }
     s.open_requested = false;
     s.open_request_pending = true;
 }
@@ -9055,7 +9070,13 @@ bool set_label(const std::string& animation, const std::string& label_in, std::s
         if (!root.is_object()) throw std::runtime_error(animation + " is not a saved animation.");
         root["label"] = label;
         write_keeping_saved_time(path, root.dump(2));
-        if (s.saved_as == safe) s.edits.label = label;
+        const auto update_label = [&](EditorDocument& document) {
+            if (document.saved_as != safe) return;
+            document.edits.label = label;
+            if (document.checkpoint) document.checkpoint->edits.label = label;
+        };
+        update_label(s);
+        if (s.kept) update_label(*s.kept);
         message = label.empty() ? animation + " is shown by its own name again." : animation + " is labelled " + label + ".";
         read_library_locked(s);
         s.status = message;
@@ -9096,7 +9117,13 @@ bool set_saved_pop(const std::string& animation, const std::string& pop_in, std:
         // Only the pop changes in the file, and not when it was saved (which of a kind plays goes by that).
         root["pop"] = pop;
         write_keeping_saved_time(saved_json(safe), root.dump(2));
-        if (s.saved_as == safe) s.edits.pop = pop;
+        const auto update_pop = [&](EditorDocument& document) {
+            if (document.saved_as != safe) return;
+            document.edits.pop = pop;
+            if (document.checkpoint) document.checkpoint->edits.pop = pop;
+        };
+        update_pop(s);
+        if (s.kept) update_pop(*s.kept);
         read_library_locked(s);
         // Filed under its new pop in every pack it is in (keeping Fixed or Alternate and its place in the cycle).
         const auto packs = s.packs;
@@ -11166,7 +11193,7 @@ bool save(std::string& message) {
         s.edits.name = name;
         s.edits.changed_here = full.changed_here; // repeated SAVE must keep the local-edit protection
         s.saved_as = name;
-        s.dirty = false;
+        s.remember_saved();
         s.tricks_read = false; // the next tick reads the custom tricks again
         read_library_locked(s);
         message = name == wanted ? "Saved " + name + "." : "Saved as " + name + ": " + wanted + " is another saved animation.";
@@ -11871,7 +11898,7 @@ bool load_game_trick(const GameTrick& trick, std::string& message) {
         s.redo.clear();
         s.time = opening_time(*s.clip);
         s.playing = false;
-        s.dirty = false; // only an edit makes it unsaved
+        s.remember_saved(); // never saved: discard returns to the game trick as opened
         message = trick.preview_only ? "Opened " + trick.label + " to edit. It is a piece of the game's own animation rather than a whole trick, "
                                        "so it is saved by the clip it came from. In game it plays whenever the game plays that piece: the studio knows it by the skater's pose, about a quarter of a second after it starts." :
             "Opened the game's " + trick.label + " (" + trick.pop + " pop). In game, skate.'s own board physics and blending still play on top of your changes.";
@@ -12023,6 +12050,7 @@ bool copy_loop_pose(const std::vector<std::string>& assets, std::string& message
             }
             edits.speed = s.edits.speed;
             s.edits = std::move(edits);
+            s.remember_saved();
         }
         const auto fresh_count = std::count_if(made.begin(), made.end(), [](const auto& m) { return m.second; });
         message = "Copied the loop's pose onto " + std::to_string(made.size()) + (made.size() == 1 ? " clip" : " clips") + " of its line (" +
@@ -12054,22 +12082,12 @@ void end_preview_locked(State& s) {
     s.playing = false;
     if (s.kept) {
         // Back to the trick that was open, as it was: its changes, its undo and redo.
-        s.clip = std::move(s.kept->clip);
-        s.edits = std::move(s.kept->edits);
-        s.undo = std::move(s.kept->undo);
-        s.redo = std::move(s.kept->redo);
-        s.saved_as = std::move(s.kept->saved_as);
+        static_cast<EditorDocument&>(s) = std::move(static_cast<EditorDocument&>(*s.kept));
         s.time = s.kept->time;
-        s.dirty = s.kept->dirty;
         s.kept.reset();
         s.status = "Preview closed: back to " + (s.edits.name.empty() ? std::string("your trick") : s.edits.name) + ".";
     } else {
-        s.edits = {};
-        s.clip.reset();
-        s.saved_as.clear();
-        s.undo.clear();
-        s.redo.clear();
-        s.dirty = false;
+        static_cast<EditorDocument&>(s) = {};
         s.status = "Preview closed.";
     }
     publish_locked(s);
@@ -12129,7 +12147,7 @@ bool open_trick_files(const std::string& safe, const std::filesystem::path& json
         }
         animation.name = safe;
         if (preview && !s.previewing && s.clip && !s.clip->empty())
-            s.kept = State::Kept{s.clip, s.edits, std::move(s.undo), std::move(s.redo), s.saved_as, s.time, s.dirty};
+            s.kept = State::Kept{std::move(static_cast<EditorDocument&>(s)), s.time};
         else if (!preview) s.kept.reset();
         s.edits = std::move(animation);
         s.edits.speed = 1; // the editor always opens a trick at x1, whatever it was saved at
@@ -12142,7 +12160,7 @@ bool open_trick_files(const std::string& safe, const std::filesystem::path& json
         s.redo.clear();
         s.time = opening_time(*s.clip);
         s.playing = false;
-        s.dirty = false;
+        s.remember_saved();
         const auto shown = s.edits.label.empty() ? safe : s.edits.label;
         message = !library ? "Previewing " + shown + ". It is not installed: GET puts it in your library." : preview ? "Previewing " + safe + "." : "Opened " + safe + ".";
         if (preview && locked) message += " " + std::string(locked_preview_only) + ".";

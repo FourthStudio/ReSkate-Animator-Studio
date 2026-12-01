@@ -12519,11 +12519,13 @@ void editor_top(ImDrawList* d, const Fonts& f, const studio::View& v, ImVec2 dis
         text(d, f.heading, 18 * k, ImVec2(bx + 32 * k, cy - 11 * k), ink, "MENU");
     }
     const float title_x = left + 172 * k;
-    const float title_w = std::max(120 * k, display.x * 0.5f - 160 * k - title_x);
+    // Leave room for all edit actions and the camera even at the narrowest menu scale.
+    const float camera_x = std::min(display.x * 0.5f, right - 940 * k);
+    const float title_w = std::max(120 * k, camera_x - 160 * k - title_x);
     text(d, f.title, 30 * k, ImVec2(title_x, y - 4 * k), white, elide(f.title, 30 * k, title_of(v), title_w));
     const float tx = open_trick_tags(d, f, v, ImVec2(title_x, y + 32 * k));
     if (v.dirty) tag(d, f, ImVec2(tx, y + 32 * k), "NOT SAVED", skate_theme::warning, IM_COL32(18, 18, 20, 255));
-    shot_switch(d, f, v, ImVec2(display.x * 0.5f, y + 23 * k));
+    shot_switch(d, f, v, ImVec2(camera_x, y + 23 * k));
     float x = right - 20 * k;
     const auto place = [&](float w) {
         x -= w;
@@ -12534,6 +12536,12 @@ void editor_top(ImDrawList* d, const Fonts& f, const studio::View& v, ImVec2 dis
     if (action(d, f, "##save", place(150 * k), ImVec2(150 * k, 46 * k), v.dirty ? "SAVE *" : "SAVE", Look::paper, v.has_clip)) save_now(v);
     if (action(d, f, "##testgame", place(200 * k), ImVec2(200 * k, 46 * k), "TEST IN GAME", Look::blue, v.has_clip)) test_now(v);
     tour_spot(TourSpot::save, ImVec2(x + 10 * k, y), ImVec2(right - 20 * k, y + 46 * k)); // TEST IN GAME and SAVE
+    if (action(d, f, "##discard", place(220 * k), ImVec2(220 * k, 46 * k), "DISCARD CHANGES", Look::ghost,
+               v.has_clip && v.dirty && !v.previewing)) {
+        std::string message;
+        studio::discard_changes(message);
+        say(message);
+    }
     if (action(d, f, "##redo", place(86 * k), ImVec2(86 * k, 46 * k), "REDO", Look::ghost, v.can_redo)) studio::redo();
     if (action(d, f, "##undo", place(86 * k), ImVec2(86 * k, 46 * k), "UNDO", Look::ghost, v.can_undo)) studio::undo();
 }

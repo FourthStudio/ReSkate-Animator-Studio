@@ -31,7 +31,7 @@ On the first start the studio builds its trick library from your own game: about
 
 1. Open **TRICKS**, search for an animation, and choose a native trick/pop to edit.
 2. Scrub or play the timeline, move or rotate body/board joints, and add keys. Use key blend-in/out to ease edits into the game's pose. Undo/redo and save are available in the editor.
-3. Save with a name of your own. Preview speed affects watching the timeline; gameplay uses normal timing.
+3. Save with a name of your own. **DISCARD CHANGES** restores the open trick to its last successful save (or its opening state if it has never been saved), clears undo/redo, and stops timeline playback. It is available only while editing an unsaved change. Discarded edits cannot be recovered with Undo. Preview speed affects watching the timeline; gameplay uses normal timing.
 4. In **LIBRARY > PLAYLISTS**, create or select a playlist and choose **+ ADD ANIMATIONS**. Add your save, choose **SET AS DEFAULT**, and **RESUME** if playback is paused.
 5. Close the studio and perform the trick in game.
 
