@@ -9,7 +9,7 @@ The Animator Studio on **ReSkate 20261209-Hotfix**: everything ReSkate's three n
 
 ## fixed
 
-- **Escape no longer opens the game's menu behind the studio's loading screen.** Before, an Escape while BACK TO THE STREETS showed took you into the SKATERS menu. Now you come out on the street.
+- **Escape on the keyboard no longer opens the game's menu behind the studio's loading screen.** Before, an Escape while BACK TO THE STREETS showed took you into the SKATERS menu. Now you come out on the street.
 
 ## what comes with ReSkate 20261205, 20261209 and its hotfix
 

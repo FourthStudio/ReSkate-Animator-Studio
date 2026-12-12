@@ -21,7 +21,7 @@ bool block_polled_input();
 bool trusted_polled_capture();
 // Atomic host-owned flags only; safe under the input publication gate.
 bool trusted_capture_flags() noexcept;
-// The Animator Studio's loading screen holds the game's keyboard, Escape too (input_capture.cpp).
+// The Animator Studio's loading screen keeps key presses from the game, Escape too (input_capture.cpp).
 bool studio_loading_holds_input() noexcept;
 bool block_polled_key(unsigned key);
 // Current upstream report writers/lifecycle permit passive raw publication.

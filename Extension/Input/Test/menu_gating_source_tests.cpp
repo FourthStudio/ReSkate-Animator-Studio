@@ -298,15 +298,15 @@ void raw_lane() {
     overlay::pause_game_input(false);
     overlay::hide_game_keys({});
 }
-// The Animator Studio's loading screen keeps the game's keyboard on each way it reads it, Escape too.
+// The Animator Studio's loading screen keeps key presses from the game in DirectInput and raw input, Escape too.
+// Polled key state stays readable, for ReSkate's own keys such as Ctrl+Shift+End.
 void studio_loading_screen(void* device) {
     observe(menu::State::closed);
     fixture_studio_loading = true;
     std::array<std::uint8_t, 256> keys{};
     capture::captured_device_state<0>(device, 256, keys.data());
     assert(keys[DIK_R] == 0 && keys[DIK_ESCAPE] == 0);
-    assert(capture::captured_async_key(VK_ESCAPE) == 0 && capture::captured_key(VK_ESCAPE) == 0);
-    assert(capture::captured_keyboard(keys.data()) && keys[VK_ESCAPE] == 0 && keys['R'] == 0);
+    assert(capture::captured_async_key(VK_ESCAPE) != 0 && capture::captured_key(VK_ESCAPE) != 0);
     RAWINPUT packet{};
     UINT size = sizeof(packet);
     fixture_raw_key = VK_ESCAPE;
