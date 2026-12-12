@@ -1,4 +1,7 @@
 #include "Extension/AnimationStudio/anim_studio.h"
+#include "Extension/Input/native_input_source.h"
+#include "Extension/Input/native_menu_observation.h"
+#include "Extension/UI/Overlay/input_capture.h"
 #include "Extension/Rendering/plugin_effects.h"
 #include "runtime_internal.h"
 #include "Extension/Customization/developer_hoodie.h"
@@ -9,7 +12,11 @@
 #include "Extension/Music/spotify_station.h"
 #include "Extension/Multiplayer/Hud/game_ui_state.h"
 #include "Extension/Music/music_inject.h"
+#include "Extension/Music/music_listen_runtime.h"
+#include "Extension/Music/game_listen_runtime.h"
 #include "Extension/World/texture_handle_limit.h"
+#include "Extension/World/time_of_day_lighting.h"
+#include "Extension/UI/Overlay/world_shader.h"
 #include "Extension/Assets/native_render_resource_pool.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Profiling/profiler.h"
@@ -18,6 +25,7 @@
 #include "Extension/Settings/replay_drafts.h"
 #include "Engine/Game/World/client_state.h"
 #include "Extension/Plugins/plugin_runtime.h"
+#include "Extension/UI/Overlay/game_map.h"
 #include "Extension/Skater/skater_movement.h"
 #include "Extension/Plugins/plugin_game_runtime.h"
 #include "Engine/Game/World/load_completion.h"
@@ -80,7 +88,7 @@ const char* state_name(DWORD state) { return dingosdk::client_state_name(state);
 // What update_model learned about this tick's client, reused by the rest of the
 // tick instead of reading the same native chains again.
 struct TickState {
-    bool valid{};
+    bool valid{}, input_ready_published{};
     DWORD state{}, game_type{};
     std::optional<bool> context;             // native_context
     std::optional<const char*> camera_issue; // camera_probe_unavailable_reason, nullptr when ready
@@ -276,15 +284,23 @@ Card largest_card() {
     factory->Release();
     return card;
 }
-// RESKATE_MESH_POOL_MB: the pool's size for this session in MB, whatever the card (520 to 3584);
-// for finding what size a map that fails needs.
-std::uint32_t override_kb() {
+// A pool size in MB from the environment, in KiB (520 to 3584 MB); 0 when not set.
+std::uint32_t size_from(const wchar_t* variable) {
     wchar_t value[16]{};
-    const auto length = GetEnvironmentVariableW(L"RESKATE_MESH_POOL_MB", value, 16);
+    const auto length = GetEnvironmentVariableW(variable, value, 16);
     if (!length || length >= 16) return 0;
     const auto megabytes = std::wcstoul(value, nullptr, 10);
     return megabytes ? static_cast<std::uint32_t>(std::clamp<std::uint64_t>(std::uint64_t{megabytes} * 1024, stock_kb, most_kb)) : 0;
 }
+// RESKATE_MESH_POOL_MB: the pool's size for this session in MB, whatever the card and the map;
+// for finding what size a map that fails needs.
+std::uint32_t override_kb() { return size_from(L"RESKATE_MESH_POOL_MB"); }
+// RESKATE_MAP_MESH_POOL_MB: the player's size for custom maps, from the launcher (Settings, GAME).
+// The automatic size is at most half the video memory free, which starves a big map on a small
+// card: on a 6 GB RTX 2060 a map with 6.6 GB of meshes got 1438 MB and took 77 s to show the
+// skater, and 15 s with 1600 MB (reported by its maker, 2026-11-16). Nothing checks that the card
+// has room for it. San Van keeps the game's own pool.
+std::uint32_t player_kb() { return size_from(L"RESKATE_MAP_MESH_POOL_MB"); }
 // What Windows lets this process use of the card's own memory now, and what it uses: the budget
 // (DXGI 1.4) and the current usage, in bytes. Nothing when the driver does not say.
 struct Budget { std::uint64_t budget{}, usage{}; };
@@ -452,7 +468,7 @@ std::uint32_t custom_pool_kb(const mesh_pool::Budget& budget, std::uint32_t curr
 // Just before a level load is submitted (the pools are re-created at its start, from the setting):
 // for a custom map, what its meshes need (mesh_pool_map_kb), at most half the video memory free
 // now (or by the card's size when the driver reports no budget); the game's own for any other.
-// RESKATE_MESH_POOL_MB sets it for every load.
+// RESKATE_MESH_POOL_MB sets it for every load, and the launcher's setting for every custom map.
 // Measured here, the map being left still holds its textures and meshes: from one custom map to the
 // next the pool came out smaller each time (1846 MB down to 1253 MB over five maps on an 8 GB
 // RTX 5050), until The Mashup loaded to a black screen (2026-10-17). So a custom map's pool is
@@ -483,7 +499,10 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
         }
         const auto current = mesh_pool_wanted_kb ? mesh_pool_wanted_kb : mesh_pool::stock_kb;
         const auto needs = bytes ? std::format("its meshes {} MB, ", bytes >> 20) : std::string();
-        if (const auto budget = mesh_pool::budget_of(card)) {
+        if (const auto chosen = mesh_pool::player_kb()) {
+            kb = chosen;
+            how = needs + "the size set in the launcher";
+        } else if (const auto budget = mesh_pool::budget_of(card)) {
             kb = custom_pool_kb(*budget, current, short_of_room);
             how = std::format("{}{} MB free of a {} MB budget", needs,
                               (budget->budget - (std::min)(budget->budget, budget->usage)) >> 20, budget->budget >> 20);
@@ -608,6 +627,8 @@ void update_model(std::uintptr_t client, TickState& frame) {
     dingosdk::refresh_named_settings(settings_wanted);
     apply_throwdown_modes();
     apply_performance_settings();
+    dingosdk::time_of_day_lighting::tick(settings_now, state == 13 || state == 21); // (13, 21: a level played)
+    dingosdk::world_shader::measure_heights(&dingosdk::local_ground_height); // a world shader's ground heights
     apply_local_connection_timeouts();
     dingosdk::job_spin::apply_default();
     apply_mesh_streaming_pool(state);
@@ -1197,6 +1218,10 @@ void update_model(std::uintptr_t client, TickState& frame) {
         dingosdk::effects::tick(r.base, client, !r.observer_failed && !loading && named_context_ready,
             r.debug_model.noclip && !dingosdk::plugins::plugin_freeze_active(), r.debug_model.park_editor);
     }
+    // Nothing after this point would otherwise end a running follow, and following() would refuse the
+    // skater's other velocity writers for good, so follow_check ends it here (at the latest when its
+    // lease runs out, with no plugin left to renew it).
+    if (r.observer_failed && dingosdk::owned_bodies::following()) dingosdk::plugins::tick_body_follow();
     if (r.observer_failed) return; // Keep the bounded restore/telemetry path available after catalog failure.
     {
         // Every tick, not at the 500 ms customization pace: the item grids follow the highlight.
@@ -1208,9 +1233,26 @@ void update_model(std::uintptr_t client, TickState& frame) {
         // Before the plugins tick, so their owned bodies see this tick's client phase (debug_busy: a
         // level request is loading).
         dingosdk::owned_bodies::tick(r.base, client, named_context_ready && !debug_busy);
+        // Whether a game menu is open, for the input hooks on the threads the game polls from
+        // (Extension/Input/native_menu_observation.h). Unknown until the game's screen model is found
+        // and while a level loads; a tick that never gets here leaves the last answer to go stale.
+        const auto menu = dingosdk::multiplayer::sample_game_ui_state(r.base);
+        dingosdk::native_menu_observation::publish(
+            named_context_ready && !debug_busy && menu.available
+                ? (menu.in_menu ? dingosdk::native_menu_observation::State::open
+                                : dingosdk::native_menu_observation::State::closed)
+                : dingosdk::native_menu_observation::State::unknown, GetTickCount64());
+        dingosdk::native_input_source::tick(r.base, client, named_context_ready && !debug_busy);
+        frame.input_ready_published = true;
         dingosdk::skater_movement::set_client(client);
+        // A follow whose lease ran out or whose facts no longer hold ends before the plugins run, so a
+        // plugin's next follow call hears the reason.
+        dingosdk::plugins::tick_body_follow();
         dingosdk::plugins::on_client_tick();
         dingosdk::plugins::tick_plugin_settings();
+        // A teleport a plugin asked for this tick starts this tick (the features' update, every 500 ms,
+        // was all that sent one).
+        dingosdk::send_waiting_teleport();
     }
     if (!has_request && now < r.next_model && state == r.previous_state) return;
     r.next_model = now + 500;
@@ -1220,6 +1262,7 @@ void update_model(std::uintptr_t client, TickState& frame) {
     const auto& current_level = description.lm_level.empty() ? description.level : description.lm_level;
     dingosdk::live_mods::set_current_level(current_level);
     dingosdk::plugins::set_level(current_level);
+    dingosdk::overlay::set_game_map_level(current_level);
     dingosdk::replay_drafts::on_client_tick(r.base, state);
     // A live mod apply hands over the destinations its mods declare. A map
     // being played that is no longer among them (its mod disabled or deleted)
@@ -1480,7 +1523,7 @@ void update_model(std::uintptr_t client, TickState& frame) {
                 (sublevel_active && client_sublevel_present));
             const bool settled = r.transition_seen && (state == 13 || state == 21) && content_confirmed;
             const bool timed_out = now - r.request_started >= 90000 && (state == 13 || state == 21) && local;
-            const bool cancelled = state == 2 || state == 24 || state == 25;
+            const bool cancelled = state == 2 || state == 24 || state == 25 || dingosdk::texture_handle_limit::giving_up_load();
             if (settled || timed_out || cancelled) {
                 const bool destination_matched = settled && equals(description.level, r.last_request) &&
                     (r.last_lm_level.empty() || equals(description.lm_level, r.last_lm_level));
@@ -1637,6 +1680,8 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
         {
             DINGO_PROFILE_ZONE("tick/update_model");
             update_model(client, tick_state);
+            if (!tick_state.input_ready_published && r.engine_thread.load() == GetCurrentThreadId())
+                dingosdk::native_input_source::tick(r.base, client, false);
         }
         if (r.engine_thread.load() != GetCurrentThreadId()) return;
         DWORD state{},game_type{};
@@ -1673,7 +1718,7 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
             if (const auto need = dingosdk::multiplayer::take_map_need()) dingosdk::map_download::offer(*need);
             dingosdk::map_download::tick();
             dingosdk::map_icons::tick();
-    dingosdk::texture_handle_limit::tick();
+    dingosdk::texture_handle_limit::tick(client);
     dingosdk::report_native_render_resources();
     // (Whether a menu of the game's is up, the music screen among them: a playlist changed then
     // is the player's own choice, and one changed in play is a speaker's music being grabbed.)
@@ -1690,6 +1735,8 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
     }
     dingosdk::spotify_station::tick();
     dingosdk::music_inject::tick();
+    dingosdk::music_listen::tick();
+    dingosdk::game_listen::tick();
         }
         dingosdk::multiplayer::refresh_identity_lists();
         // How much memory the game holds, beside what a session adds to it: said when it has
@@ -1852,6 +1899,8 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
         }
     }
     catch (const std::exception&) {
+        if (r.engine_thread.load() == GetCurrentThreadId())
+            dingosdk::native_input_source::tick(r.base, client, false);
         if (!r.observer_failed.exchange(true)) activity_line(dingosdk::ConsoleSource::runtime,
             "Debug controller stopped after an observation error. See the runtime log.", dingosdk::ConsoleSeverity::error);
         std::lock_guard lock(r.mutex);

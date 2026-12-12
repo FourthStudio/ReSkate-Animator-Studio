@@ -1110,6 +1110,35 @@ void resolve_popup(const Fonts& fonts, ModsPanel& panel, Request& request) {
     ImGui::EndPopup();
 }
 
+// The ways out a skipped folder's row offers (launcher_mods::fix_skipped, replace_with_skipped, remove_skipped).
+enum class SkippedWay { fix, replace, remove };
+
+// A skipped folder's Fix, Replace or Remove, and the list read again.
+void settle_skipped(Launcher& launcher, ModsPanel& panel, const launcher_mods::SkippedFolder& skipped, SkippedWay way) {
+    std::string message;
+    bool error = false;
+    try {
+        if (way == SkippedWay::remove) {
+            launcher_mods::remove_skipped(panel.root, skipped.folder);
+            message = "Moved " + skipped.folder + " to the Recycle Bin.";
+        } else if (way == SkippedWay::replace) {
+            const auto name = launcher_mods::replace_with_skipped(panel.root, skipped.folder);
+            message = "Moved the other copy of " + name + " to the Recycle Bin and " + skipped.folder + " to " + name +
+                      ". It loads the next time Skate starts.";
+        } else {
+            const auto name = launcher_mods::fix_skipped(panel.root, skipped.folder);
+            message = "Moved " + skipped.folder + " to " + name + ". It loads the next time Skate starts.";
+        }
+        logging::write(logging::Level::info, logging::Channel::launcher, message);
+    } catch (const std::exception& failure) {
+        message = failure.what();
+        error = true;
+    }
+    scan(panel, launcher.session());
+    panel.message = message;
+    panel.message_error = error;
+}
+
 // Beside the list, in the same box: the mod last clicked, with what a row has no room for (what
 // it says it is, its version, its size) and what is done to one mod. Its README and its items
 // want the whole window, so they stay in the overview popup, opened from here. With no mod
@@ -1551,6 +1580,38 @@ void installed_page(Launcher& launcher, const Fonts& fonts, ModsPanel& panel, HW
         for (const auto& name : panel.list.missing) missing += (missing.empty() ? "" : ", ") + name;
         ImGui::TextDisabled("mods.json also lists folders that are not installed: %s", missing.c_str());
     }
+    // Folders the game passes by without a word (launcher_mods::skipped_folders): a name it does not
+    // take, or a mod unpacked into a folder of its own. Each has its way out beside it: Fix moves the
+    // mod to where it loads, a second copy of an installed mod can go to the Recycle Bin, and one
+    // with a newer version than the installed copy can take its place.
+    std::optional<std::pair<launcher_mods::SkippedFolder, SkippedWay>> skipped_action;
+    for (const auto& skipped : panel.skipped) {
+        ImGui::PushID(skipped.folder.c_str());
+        const auto button = [&](const char* label, SkippedWay way, const std::string& tooltip) {
+            ImGui::BeginDisabled(installing);
+            if (ImGui::SmallButton(label)) skipped_action.emplace(skipped, way);
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", tooltip.c_str());
+            ImGui::SameLine();
+        };
+        if (skipped.newer)
+            button("Replace", SkippedWay::replace, "Moves the installed " + skipped.name + " (" + skipped.installed_version +
+                   ") to the Recycle Bin, where it can be restored, and puts this one (" + skipped.version + ") in its place.");
+        if (skipped.copy)
+            button("Remove", SkippedWay::remove, "Moves " + skipped.folder + " to the Recycle Bin, where it can be restored.");
+        else
+            button("Fix", SkippedWay::fix, "Moves it to Mods\\" + skipped.name + ", where the game loads it.");
+        auto line = skipped.folder + " does not load: " + skipped.reason;
+        if (skipped.copy) {
+            line += ". It looks like a second copy of " + skipped.name + ", which is in the Mods folder already";
+            if (skipped.newer) line += ", and newer: " + skipped.version + " here, " + skipped.installed_version + " installed";
+            else if (!skipped.version.empty() && !skipped.installed_version.empty())
+                line += " (" + skipped.version + " here, " + skipped.installed_version + " installed)";
+        }
+        line += ".";
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(color::warning), "%s", line.c_str());
+        ImGui::PopID();
+    }
     ImGui::PopTextWrapPos();
     ImGui::Spacing();
 
@@ -1680,6 +1741,8 @@ void installed_page(Launcher& launcher, const Fonts& fonts, ModsPanel& panel, HW
     }
     resolve_popup(fonts, panel, request);
     if (request.kind != Request::Kind::none) carry_out(panel, installed, request);
+    // (Last, as the list is read again: the rows above were drawn from the one before.)
+    if (skipped_action) settle_skipped(launcher, panel, skipped_action->first, skipped_action->second);
 }
 
 // Everything an installed mod says about itself, in a popup over the page: its README, which wants
@@ -1843,24 +1906,52 @@ void mod_overview(const Fonts& fonts, ModsPanel& panel, const thunderstore::Inst
 
 } // namespace
 
-fs::path pick_path(HWND owner, bool folder, const wchar_t* title, const wchar_t* filter_name, const wchar_t* filter_pattern) {
+namespace {
+
+ComPtr<IFileOpenDialog> file_picker(FILEOPENDIALOGOPTIONS flags, const wchar_t* title, const wchar_t* filter_name, const wchar_t* filter_pattern) {
     ComPtr<IFileOpenDialog> dialog;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return {};
     FILEOPENDIALOGOPTIONS options{};
-    dialog->GetOptions(&options);
-    dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | (folder ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST));
-    if (!folder && filter_name && filter_pattern) {
-        const COMDLG_FILTERSPEC filter[]{{filter_name, filter_pattern}};
-        dialog->SetFileTypes(1, filter);
-    }
+    if (FAILED(dialog->GetOptions(&options)) ||
+        FAILED(dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | flags))) return {};
     dialog->SetTitle(title);
-    if (FAILED(dialog->Show(owner))) return {};
+    if (filter_name && filter_pattern) {
+        const COMDLG_FILTERSPEC filter{filter_name, filter_pattern};
+        dialog->SetFileTypes(1, &filter);
+    }
+    return dialog;
+}
+
+fs::path picked_path(IShellItem* item) {
+    PWSTR chosen{};
+    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &chosen))) return {};
+    const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> path(chosen, CoTaskMemFree);
+    return fs::path(path.get());
+}
+
+}
+
+fs::path pick_path(HWND owner, bool folder, const wchar_t* title, const wchar_t* filter_name, const wchar_t* filter_pattern) {
+    const auto dialog = file_picker(folder ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST, title, filter_name, filter_pattern);
     ComPtr<IShellItem> item;
-    PWSTR path{};
-    if (FAILED(dialog->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) return {};
-    fs::path result(path);
-    CoTaskMemFree(path);
-    return result;
+    if (!dialog || FAILED(dialog->Show(owner)) || FAILED(dialog->GetResult(&item))) return {};
+    return picked_path(item.Get());
+}
+
+std::vector<fs::path> pick_files(HWND owner, const wchar_t* title, const wchar_t* filter_name, const wchar_t* filter_pattern) {
+    const auto dialog = file_picker(FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT, title, filter_name, filter_pattern);
+    ComPtr<IShellItemArray> items;
+    DWORD count{};
+    if (!dialog || FAILED(dialog->Show(owner)) || FAILED(dialog->GetResults(&items)) || FAILED(items->GetCount(&count)))
+        return {};
+    std::vector<fs::path> paths;
+    for (DWORD i = 0; i < count; ++i) {
+        ComPtr<IShellItem> item;
+        if (FAILED(items->GetItemAt(i, &item))) continue;
+        auto path = picked_path(item.Get());
+        if (!path.empty()) paths.push_back(std::move(path));
+    }
+    return paths;
 }
 
 void wait_for_conflict_check(const ModsPanel& panel) {
@@ -1919,6 +2010,7 @@ void prepare_mods(ModsPanel& panel, const launcher_app::Session& session) {
     if (panel.root.empty()) {
         panel.root = launcher_mods::mods_root(session.paths.directory);
         panel.list = mods::scan_mods(panel.root.parent_path());
+        panel.skipped = launcher_mods::skipped_folders(panel.list);
         want_conflict_check(panel, 0);
         read_conflict_choices(panel);
     }
@@ -1940,6 +2032,7 @@ void scan(ModsPanel& panel, const launcher_app::Session& session) {
     const std::string picked = panel.selected >= 0 && panel.selected < static_cast<int>(panel.list.entries.size())
         ? panel.list.entries[static_cast<std::size_t>(panel.selected)].mod.name : std::string();
     panel.list = mods::scan_mods(panel.root.parent_path());
+    panel.skipped = launcher_mods::skipped_folders(panel.list);
     panel.selected = -1;
     for (std::size_t at = 0; at < panel.list.entries.size() && !picked.empty(); ++at)
         if (panel.list.entries[at].mod.name == picked) panel.selected = static_cast<int>(at);
@@ -1949,7 +2042,7 @@ void scan(ModsPanel& panel, const launcher_app::Session& session) {
     panel.sizes.clear();
     for (const auto& entry : panel.list.entries) panel.sizes[entry.mod.name] = folder_size(entry.mod.directory);
     read_items_left_out(panel);
-    start_vram_scan(panel);
+    request_vram_scan(panel.vram);
     panel.scanned = true;
     std::erase_if(panel.marked, [&](const std::string& name) {
         return std::none_of(panel.list.entries.begin(), panel.list.entries.end(),
@@ -2122,8 +2215,8 @@ void mods_window(Launcher& launcher, const Fonts& fonts, ImVec2 size, Ui& ui, Mo
     // the whole window. It sits at (0, 0), so window and screen space agree.
     const auto frame = begin_page("##mods_panel", size);
     // Both lists draw mod icons, so both need finished ones uploaded.
-    pump_icons(panel);
     pump_mod_items(panel);
+    pump_icons(panel);
     pump_vram_scan(panel);
     auto* draw = ImGui::GetWindowDrawList();
     const bool installing = panel.installing;

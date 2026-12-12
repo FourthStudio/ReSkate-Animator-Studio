@@ -1,4 +1,5 @@
 #include "gui_internal.h"
+#include "Engine/Core/Platform/path_text.h"
 
 #include "Engine/Game/World/world_names.h"
 #include "Engine/Core/Log/logging.h"
@@ -478,6 +479,21 @@ void page_game(Launcher& launcher, Ui& ui, bool& open) {
             end_row();
         }
     }
+    if (begin_row("Custom map mesh memory", "Raise it if a big map loads slowly or never finishes.",
+            "Video memory kept for a custom map's meshes. Automatic takes what the map needs, at most half of what is free as it "
+            "loads; a big map on a card of 6 GB or less can need more than that. Too much leaves no room for textures, and the "
+            "game can run out of video memory. San Vansterdam is not changed.")) {
+        const auto name = [](int mb) { return mb ? std::format("{} MB", mb) : std::string("Automatic"); };
+        if (ImGui::BeginCombo("##map_mesh_pool", name(settings.map_mesh_pool_mb).c_str())) {
+            for (const int mb : map_mesh_pools)
+                if (ImGui::Selectable(name(mb).c_str(), mb == settings.map_mesh_pool_mb) && mb != settings.map_mesh_pool_mb) {
+                    settings.map_mesh_pool_mb = mb;
+                    launcher.save();
+                }
+            ImGui::EndCombo();
+        }
+        end_row();
+    }
     row_switch("Discord status", "Show where you are skating on your Discord profile.", settings.discord_status,
                "Show on your Discord profile where you are skating: the map, the server or lobby and how many are in it. "
                "Off, the game does not talk to Discord at all.");
@@ -593,6 +609,70 @@ bool page_keys(Settings& settings, Ui& ui) {
 void page_advanced(Launcher& launcher, Ui& ui) {
     auto& settings = launcher.settings();
     begin_group("LAUNCHER");
+    auto& images = settings.background_images;
+    if (begin_row("Background", "Pick a background or shuffle your saved images on startup.")) {
+        ImGui::BeginDisabled(ui.background_loading);
+        ImGui::SetNextItemWidth(S(row_control));
+        const auto current = settings.background_mode == BackgroundMode::custom
+            ? path_utf8(images.selected.filename()) : std::string(background_option(settings.background_mode).label);
+        if (ImGui::BeginCombo("##launcher_background", current.c_str(), ImGuiComboFlags_HeightLarge)) {
+            for (const auto& option : background_options) {
+                if (option.mode == BackgroundMode::custom) continue;
+                const bool selected = settings.background_mode == option.mode;
+                if (ImGui::Selectable(option.label, selected) && (!selected || option.mode == BackgroundMode::shuffle))
+                    ui.background_request = Ui::BackgroundRequest{option.mode, {}};
+                if (selected) ImGui::SetItemDefaultFocus();
+            }
+            if (!images.saved.empty()) ImGui::Separator();
+            for (const auto& path : images.saved) {
+                const auto full_name = path_utf8(path);
+                ImGui::PushID(full_name.c_str());
+                const bool selected = settings.background_mode == BackgroundMode::custom && images.selected == path;
+                if (ImGui::Selectable((path_utf8(path.filename()) + "###image").c_str(), selected))
+                    ui.background_request = Ui::BackgroundRequest{BackgroundMode::custom, path};
+                if (selected) ImGui::SetItemDefaultFocus();
+                ImGui::SetItemTooltip("%s", full_name.c_str());
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+        end_row();
+    }
+    if (begin_row("Custom images", "Add JPG or PNG files. Keep the originals where the launcher can find them.")) {
+        ImGui::BeginDisabled(ui.background_loading);
+        if (ImGui::Button("Add images...", ImVec2(S(130), 0))) ui.browse_backgrounds = true;
+        ImGui::SameLine(0, S(8));
+        ImGui::BeginDisabled(images.saved.empty());
+        if (ImGui::Button("Manage...", ImVec2(S(row_control - 138), 0))) ImGui::OpenPopup("##saved_backgrounds");
+        ImGui::EndDisabled();
+        ImGui::SetNextWindowSizeConstraints(ImVec2(S(280), 0), ImVec2(S(420), S(320)));
+        if (ImGui::BeginPopup("##saved_backgrounds")) {
+            std::optional<fs::path> remove;
+            for (const auto& path : images.saved) {
+                const auto full_name = path_utf8(path);
+                ImGui::PushID(full_name.c_str());
+                if (ImGui::Button("Remove")) remove = path;
+                ImGui::SameLine();
+                ImGui::TextUnformatted(path_utf8(path.filename()).c_str());
+                ImGui::SetItemTooltip("%s", full_name.c_str());
+                ImGui::PopID();
+            }
+            if (remove) {
+                if (images.remove(*remove) && settings.background_mode == BackgroundMode::custom) {
+                    settings.background_mode = BackgroundMode::shuffle;
+                    ui.background_request = Ui::BackgroundRequest{BackgroundMode::shuffle, {}};
+                }
+                launcher.save();
+                if (images.saved.empty()) ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+        ImGui::EndDisabled();
+        end_row();
+    }
+    if (g_page.group_open && ui.background_loading) notice("Loading background...");
+    if (g_page.group_open && !ui.background_error.empty()) notice(ui.background_error.c_str(), color::danger);
     if (begin_row("Interface size", "The launcher's text and layout. Takes a restart.",
             "Makes the launcher's text and layout bigger or smaller. A size too big for this screen is cut to the largest that "
             "fits. Applies when the launcher starts again.")) {

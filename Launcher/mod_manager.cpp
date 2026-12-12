@@ -1,9 +1,11 @@
 #include "mod_manager.h"
 #include "text_encoding.h"
+#include "thunderstore.h"
 
 #include "Engine/Vfs/mod_list.h"
 #include "Engine/Core/Json/json.h"
 #include "Engine/Core/Platform/launcher_support.h"
+#include "Engine/Core/Platform/user_data_paths.h"
 
 #include <Windows.h>
 #include <shellapi.h>
@@ -13,8 +15,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <deque>
 #include <fstream>
 #include <optional>
+#include <set>
 #include <string_view>
 #include <vector>
 
@@ -254,6 +258,44 @@ private:
     fs::path path_;
 };
 
+// Moves a folder that was just unpacked. Windows will not rename a folder while any file in it is
+// open, and an antivirus opens the files of a fresh unpack for a moment to scan them: the install's
+// last move failed now and then with Windows error 5 while other downloads were landing, and the
+// same install worked when tried again. So a busy folder is waited out for a few seconds, as
+// open_to_read (launcher_pe.cpp) does for a fresh download. Returns 0, or the last Windows error.
+DWORD move_unpacked(const fs::path& from, const fs::path& to) {
+    for (int attempt = 1;; ++attempt) {
+        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return ERROR_SUCCESS;
+        const auto error = GetLastError();
+        const bool busy = error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION;
+        if (!busy || attempt == 50) return error;
+        Sleep(100);
+    }
+}
+
+// A package's folder name is cut to mods::maximum_mod_name, so two packages whose names start alike
+// share a folder: Valhalla_Industries' Street_Fighter_6_Skateboard_Deck_Collection_Vol1 and _Vol2 both
+// go into "Valhalla_Industries-Street_Fighter_6_Skateboard_Deck_Collection_", and installing one
+// replaced the other without a word. So a copy for a folder at the limit whose manifest.json names
+// a different package from the one there is refused. A folder under the limit holds the whole name, and
+// a mod without a manifest naming it is replaced as before. A copy is checked when it is installed
+// (commit), when it is put aside for the next start (install_later), and again at that start, right
+// before it goes in (apply_pending): by then the folder can hold another package.
+void refuse_other_package(const fs::path& installed, const fs::path& incoming, const std::string& name) {
+    if (name.size() < mods::maximum_mod_name) return;
+    const auto have = read_manifest(installed / mods::manifest_file);
+    const auto coming = read_manifest(incoming / mods::manifest_file);
+    const auto named = [](const std::optional<Json>& json) {
+        return json && json->contains("name") && json->at("name").is_string() && !json->at("name").string().empty();
+    };
+    if (!named(have) || !named(coming)) return;
+    const auto& have_name = have->at("name").string();
+    const auto& coming_name = coming->at("name").string();
+    if (lower(have_name) == lower(coming_name)) return;
+    throw OtherPackageInstalled(coming_name + " was not installed: its folder, " + name + " (a name cut to " +
+        std::to_string(mods::maximum_mod_name) + " characters), holds " + have_name + ". Nothing was replaced.");
+}
+
 // Moves the finished staging folder into place, replacing only when asked. The copy it
 // replaces (an update, mostly) is deleted for good rather than recycled: it is moved aside
 // into the staging folder first, so a new copy that cannot go in leaves the old one where it was.
@@ -263,13 +305,13 @@ void commit(const fs::path& mods, const Staging& staging, const std::string& nam
     fs::path aside;
     if (fs::exists(target, error)) {
         if (!replace) throw AlreadyInstalled(name);
+        refuse_other_package(target, staging.path(), name);
         aside = staging.path().parent_path() / (from_utf8(name).wstring() + L".replaced");
         fs::remove_all(aside, error);
         if (!MoveFileExW(target.c_str(), aside.c_str(), MOVEFILE_WRITE_THROUGH))
             fail("Could not replace " + name + ": close anything using its files (the game, an editor) and try again.");
     }
-    if (!MoveFileExW(staging.path().c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) {
-        const auto code = GetLastError();
+    if (const auto code = move_unpacked(staging.path(), target)) {
         if (!aside.empty()) MoveFileExW(aside.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH);
         fail("Could not move the mod into the Mods folder (Windows error " + std::to_string(code) + ").");
     }
@@ -607,10 +649,9 @@ std::string game_data_signature(const std::vector<DataMod>& mods, const std::map
 }
 
 std::filesystem::path game_shader_cache() {
-    std::array<wchar_t, 32768> local{};
-    const auto size = GetEnvironmentVariableW(L"LOCALAPPDATA", local.data(), static_cast<DWORD>(local.size()));
-    if (!size || size >= local.size()) return {};
-    return fs::path(local.data()) / L"ReSkate" / L"Game" / L"Skate" / L"cache";
+    // The redirected game's cache: under a separate user-data root in a test launch, so clearing it
+    // never empties the player's own. Empty when that folder cannot be used.
+    try { return user_data::root() / L"Game" / L"Skate" / L"cache"; } catch (...) { return {}; }
 }
 
 std::vector<std::string> empty_folder(const std::filesystem::path& folder) {
@@ -662,6 +703,245 @@ std::vector<std::string> remove_many(const fs::path& mods, const std::vector<std
 }
 
 namespace {
+// How many folders into a skipped folder its mod is looked for (pack/Mods/Name/layout.toc, as
+// release zips have it), and at most how many of its files are read: enough to find a mod
+// unpacked into a folder of its own, without reading all of a big folder that holds none.
+constexpr int skipped_depth = 3;
+constexpr std::size_t skipped_files = 4096;
+
+// A folder's files down to skipped_depth folders, named as install() names a folder's, never
+// read through a link. A level at a time, so the files nearest the top are in before the cap.
+std::vector<std::string> shallow_files(const fs::path& folder) {
+    std::vector<std::string> files;
+    std::deque<std::pair<fs::path, int>> folders{{folder, 0}};
+    while (!folders.empty() && files.size() < skipped_files) {
+        const auto [at, depth] = std::move(folders.front());
+        folders.pop_front();
+        std::error_code error;
+        for (fs::directory_iterator it(at, fs::directory_options::skip_permission_denied, error), end;
+             !error && it != end && files.size() < skipped_files; it.increment(error)) {
+            std::error_code entry;
+            if (links_elsewhere(it->path())) continue;
+            if (it->is_directory(entry)) {
+                if (depth < skipped_depth) folders.emplace_back(it->path(), depth + 1);
+                continue;
+            }
+            if (!it->is_regular_file(entry)) continue;
+            if (auto name = safe_entry(utf8(it->path().lexically_relative(folder).generic_wstring())); name && !name->empty())
+                files.push_back(std::move(*name));
+        }
+    }
+    return files;
+}
+
+// Why the game does not take `name` (UTF-8) for a mod folder's (mods::valid_mod_name), in words
+// for the player; empty when it does.
+std::string name_problem(const std::string& name) {
+    if (mods::valid_mod_name(name)) return {};
+    for (std::size_t at = 0; at < name.size(); ++at) {
+        const auto ch = static_cast<unsigned char>(name[at]);
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+            ch == '_' || ch == '-' || ch == '.' || ch == ' ')
+            continue;
+        auto end = at + 1;   // all of a character that UTF-8 spells in more than one byte
+        while (ch >= 0xc0 && end < name.size() && (static_cast<unsigned char>(name[end]) & 0xc0) == 0x80) ++end;
+        return "its name has \"" + name.substr(at, end - at) +
+               "\", and only letters, digits, spaces, _, - and . can be in a mod folder's name";
+    }
+    if (name.size() > mods::maximum_mod_name)
+        return "its name is " + std::to_string(name.size()) + " characters long, and a mod folder's can be " +
+               std::to_string(mods::maximum_mod_name) + " at most";
+    return "the game does not take its name for a mod folder's";
+}
+
+// The version a mod's manifest.json gives (Thunderstore's version_number), or "" when it has none.
+std::string manifest_version(const fs::path& folder) {
+    const auto json = read_manifest(folder / mods::manifest_file);
+    if (!json) return {};
+    for (const auto* key : {"version_number", "version"})
+        if (json->contains(key) && json->at(key).is_string() && json->at(key).string().size() <= 32) return json->at(key).string();
+    return {};
+}
+
+// Whether the game finds anything to load at a listed folder's top (mods::describe_mod). One that
+// holds only a package's manifest.json and icon.png, with the mod a folder further in, is listed
+// and loads nothing.
+bool loads_something(const mods::Mod& mod) {
+    std::error_code error;
+    return mod.provides_layout || mod.provides_levels || mod.provides_objects || mod.provides_music ||
+           !mod.park_maps.empty() || fs::is_regular_file(mod.directory / mods::plugin_manifest_file, error);
+}
+
+// A folder the game passes by, looked into: where install() would find its mod, if it holds one.
+struct Look {
+    SkippedFolder skipped;
+    Root root;
+    std::vector<std::string> files;
+};
+std::optional<Look> look_into(const fs::path& mods, const std::string& folder) {
+    Look look;
+    look.files = shallow_files(mods / from_utf8(folder));
+    const auto root = mod_root(look.files);
+    if (!root || !root->content) return std::nullopt;
+    look.root = *root;
+    auto& skipped = look.skipped;
+    skipped.folder = folder;
+    if (!root->folder.empty()) {
+        skipped.reason = "its mod is a folder further in, at " + folder + "/" + root->folder.substr(0, root->folder.size() - 1);
+    } else {
+        skipped.reason = name_problem(folder);
+        // (A folder with a name the game takes and its mod at its top loads: it came in after the list was read.)
+        if (skipped.reason.empty()) return std::nullopt;
+    }
+    skipped.name = mod_name(*root, folder, {});
+    std::error_code error;
+    skipped.copy = lower(skipped.name) != lower(folder) && fs::exists(mods / from_utf8(skipped.name), error);
+    if (skipped.copy) {
+        // The manifest.json that would go in with it: the package's at the top when it carries one there.
+        const auto top = mods / from_utf8(folder);
+        skipped.version = manifest_version(carried(*root, look.files, "manifest.json") ? top : top / from_utf8(root->folder));
+        skipped.installed_version = manifest_version(mods / from_utf8(skipped.name));
+        skipped.newer = !skipped.version.empty() && !skipped.installed_version.empty() &&
+                        thunderstore::compare_versions(skipped.version, skipped.installed_version) > 0;
+    }
+    return look;
+}
+
+// Whether anything but folders is in `folder`, all the way down. A link counts: it is the
+// player's, and what it leads to is not ReSkate's to remove.
+bool holds_anything(const fs::path& folder) {
+    std::error_code error;
+    for (fs::recursive_directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+        std::error_code entry;
+        if (links_elsewhere(it->path()) || !it->is_directory(entry)) return true;
+    }
+    return static_cast<bool>(error);   // (one that cannot be read may hold anything)
+}
+
+void move_folder(const fs::path& from, const fs::path& to) {
+    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return;
+    const auto code = GetLastError();
+    fail("Could not move " + utf8(from.filename().wstring()) + " to " + utf8(to.filename().wstring()) +
+         ": close anything using its files and try again (Windows error " + std::to_string(code) + ").");
+}
+
+// Only a folder of the Mods folder itself, named as it is there, and never one of ReSkate's own.
+void need_skipped_name(const std::string& folder) {
+    if (folder.empty() || folder.front() == '.' || folder.find_first_of("/\\:") != std::string::npos)
+        fail("\"" + folder + "\" is not a folder of the Mods folder.");
+}
+
+// Whether the game lists `folder` and finds something at its top to load.
+bool loads(const mods::ModList& list, const std::string& folder) {
+    return std::any_of(list.entries.begin(), list.entries.end(),
+        [&](const mods::ModEntry& entry) { return lower(entry.mod.name) == lower(folder) && loads_something(entry.mod); });
+}
+} // namespace
+
+std::vector<SkippedFolder> skipped_folders(const mods::ModList& list) noexcept {
+    std::vector<SkippedFolder> result;
+    try {
+        // A listed folder is looked into only when the game finds nothing at its top to load: a
+        // package unpacked whole, its manifest.json at the top and the mod a folder further in.
+        std::set<std::string> loading;
+        for (const auto& entry : list.entries)
+            if (loads_something(entry.mod)) loading.insert(lower(entry.mod.name));
+        std::error_code error;
+        for (fs::directory_iterator it(list.root, error), end; !error && it != end; it.increment(error)) {
+            std::error_code entry;
+            if (!it->is_directory(entry) || links_elsewhere(it->path())) continue;
+            const auto folder = utf8(it->path().filename().wstring());
+            if (folder.empty() || folder.front() == '.' || loading.contains(lower(folder))) continue;
+            if (auto look = look_into(list.root, folder)) result.push_back(std::move(look->skipped));
+        }
+        std::sort(result.begin(), result.end(),
+            [](const SkippedFolder& a, const SkippedFolder& b) { return lower(a.folder) < lower(b.folder); });
+    } catch (...) {
+        result.clear();
+    }
+    return result;
+}
+
+namespace {
+// The moves of fix_skipped, once nothing is in the way at Mods/<name>.
+void move_mod(const fs::path& mods, const std::string& folder, const Look& look) {
+    const auto& skipped = look.skipped;
+    const auto source = mods / from_utf8(folder), target = mods / from_utf8(skipped.name);
+    if (look.root.folder.empty()) {
+        move_folder(source, target);
+        return;
+    }
+    // The mod is further in. When it takes the name of the folder it is in, that folder steps aside
+    // first, keeping what else it holds.
+    auto outer = source;
+    if (lower(skipped.name) == lower(folder)) {
+        std::error_code error;
+        for (int n = 1;; ++n) {
+            outer = mods / from_utf8(folder + (n == 1 ? std::string(" (rest)") : " (rest " + std::to_string(n) + ")"));
+            if (!fs::exists(outer, error)) break;
+            if (n == 9) fail("Could not move " + folder + " aside: rename or remove the " + folder + " (rest) folders first.");
+        }
+        move_folder(source, outer);
+    }
+    auto inner = outer / from_utf8(look.root.folder.substr(0, look.root.folder.size() - 1));
+    inner.make_preferred();
+    try {
+        move_folder(inner, target);
+    } catch (...) {
+        if (outer != source) MoveFileExW(outer.c_str(), source.c_str(), MOVEFILE_WRITE_THROUGH);
+        throw;
+    }
+    // Thunderstore's package files at the top go in with it, over the mod's own copies, as an install takes them.
+    for (const auto& file : look.files)
+        if (file.find('/') == std::string::npos && carried(look.root, look.files, file))
+            MoveFileExW((outer / from_utf8(file)).c_str(), (target / from_utf8(file)).c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    // Nothing but empty folders left behind goes; anything else stays where the player can find it.
+    std::error_code error;
+    if (!holds_anything(outer)) fs::remove_all(outer, error);
+}
+
+// fix_skipped, and replace_with_skipped when `replace`: then the installed copy goes to the
+// Recycle Bin first, and if the move fails after that, the message says where it is.
+std::string move_skipped(const fs::path& mods, const std::string& folder, bool replace) {
+    need_skipped_name(folder);
+    if (loads(mods::scan_mods(mods.parent_path()), folder)) fail(folder + " loads already.");
+    const auto look = look_into(mods, folder);
+    if (!look) fail(folder + " holds no mod for the game to load.");
+    const auto& name = look->skipped.name;
+    if (!replace) {
+        if (look->skipped.copy) throw AlreadyInstalled(name);
+        move_mod(mods, folder, *look);
+        return name;
+    }
+    const auto installed = mods / from_utf8(name);
+    if (!look->skipped.copy) fail("No other copy of " + name + " is in the Mods folder for " + folder + " to replace.");
+    if (links_elsewhere(installed)) fail(name + " in the Mods folder is a link: remove it yourself first.");
+    recycle(installed);
+    try {
+        move_mod(mods, folder, *look);
+    } catch (const std::exception& failure) {
+        fail(std::string(failure.what()) + " The other copy of " + name + " is in the Recycle Bin, where it can be restored.");
+    }
+    return name;
+}
+} // namespace
+
+std::string fix_skipped(const fs::path& mods, const std::string& folder) { return move_skipped(mods, folder, false); }
+
+std::string replace_with_skipped(const fs::path& mods, const std::string& folder) { return move_skipped(mods, folder, true); }
+
+void remove_skipped(const fs::path& mods, const std::string& folder) {
+    need_skipped_name(folder);
+    if (loads(mods::scan_mods(mods.parent_path()), folder))
+        fail(folder + " is a mod the game loads: uninstall it from the list instead.");
+    const auto target = mods / from_utf8(folder);
+    std::error_code error;
+    if (!fs::is_directory(target, error) || links_elsewhere(target)) fail("\"" + folder + "\" is not a folder of the Mods folder.");
+    recycle(target);
+}
+
+namespace {
 constexpr wchar_t removals_file[] = L"remove.txt";
 fs::path pending_root(const fs::path& mods) { return mods / from_utf8(pending_folder); }
 std::vector<std::string> read_removals(const fs::path& mods) {
@@ -691,11 +971,43 @@ void write_removals(const fs::path& mods, const std::vector<std::string>& names)
     if (!MoveFileExW(temporary.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         fail("Could not note the mod to uninstall.");
 }
+
+// A waiting copy that is refused (OtherPackageInstalled) leaves the queue whole before any of it is deleted.
+// Deleted where it waited, it was cut short at a file still open, often with its manifest.json gone already, and
+// the next start took what was left for a copy that names no package and moved it over the package installed.
+// So it is moved into this dot folder of the pending folder, which pending() passes by, and deleted there; what
+// cannot be deleted yet is deleted at the next start. A copy that cannot be moved (Windows will not rename a folder
+// while a file in it is open) stays as it is, manifest and all, and is refused again at the next start.
+constexpr wchar_t refused_folder[] = L".refused";
+// Returns 0 once the copy is out of the queue, or the Windows error that kept it there.
+DWORD drop_refused(const fs::path& mods, const std::string& name) {
+    const auto refused = pending_root(mods) / refused_folder;
+    const auto out = refused / from_utf8(name);
+    std::error_code error;
+    fs::remove_all(out, error);
+    fs::create_directories(refused, error);
+    const DWORD kept = MoveFileExW((pending_root(mods) / from_utf8(name)).c_str(), out.c_str(), MOVEFILE_WRITE_THROUGH) ? ERROR_SUCCESS : GetLastError();
+    if (!kept) fs::remove_all(out, error);
+    if (fs::is_empty(refused, error)) fs::remove(refused, error);
+    return kept;
+}
 } // namespace
 
 std::string install_later(const fs::path& mods, const fs::path& source, const Progress& progress,
                           const std::atomic<bool>& cancel, const InstallOptions& options) {
     const auto name = install(pending_root(mods), source, true, progress, cancel, options);
+    // The waiting copy goes over the installed one at the next start, so it is held to the same check
+    // now, and apply_pending checks it again then.
+    const auto copy = pending_root(mods) / from_utf8(name);
+    try {
+        refuse_other_package(mods / from_utf8(name), copy, name);
+    } catch (const OtherPackageInstalled&) {
+        // (If it cannot leave the queue, the next start refuses it.)
+        drop_refused(mods, name);
+        std::error_code error;
+        if (fs::is_empty(pending_root(mods), error)) fs::remove(pending_root(mods), error);
+        throw;
+    }
     auto removals = read_removals(mods);
     if (std::erase(removals, name)) write_removals(mods, removals);
     return name;
@@ -727,17 +1039,42 @@ Pending pending(const fs::path& mods) noexcept {
 std::vector<std::string> apply_pending(const fs::path& mods) noexcept {
     std::vector<std::string> lines;
     try {
-        const auto waiting = pending(mods);
-        if (waiting.updates.empty() && waiting.removals.empty()) return lines;
         const auto root = pending_root(mods);
+        {
+            // What was left of copies refused at an earlier start: out of the queue already, so only deleted.
+            std::error_code error;
+            fs::remove_all(root / refused_folder, error);
+        }
+        const auto waiting = pending(mods);
+        if (waiting.updates.empty() && waiting.removals.empty()) {
+            std::error_code error;
+            if (fs::is_empty(root, error)) fs::remove(root, error);
+            return lines;
+        }
         for (const auto& name : waiting.updates) {
             const auto target = mods / from_utf8(name), copy = root / from_utf8(name);
             const auto aside = root / (from_utf8(name).wstring() + L".replaced");
             std::error_code error;
             fs::remove_all(aside, error);
-            if (fs::exists(target, error) && !MoveFileExW(target.c_str(), aside.c_str(), MOVEFILE_WRITE_THROUGH)) {
-                lines.push_back("The update of " + name + " waits: its folder is in use (Windows error " + std::to_string(GetLastError()) + ").");
-                continue;
+            if (fs::exists(target, error)) {
+                // install_later checked the copy against the package installed when it was put aside, but the
+                // folder can hold another package by now: the installed one moved out of Mods and one whose name
+                // is cut to the same folder installed in its place. A copy put aside by an older build was never
+                // checked. The installed package stays, and the copy is dropped rather than refused again at
+                // every start (drop_refused: out of the queue first, then deleted).
+                try {
+                    refuse_other_package(target, copy, name);
+                } catch (const OtherPackageInstalled& other) {
+                    const auto kept = drop_refused(mods, name);
+                    lines.push_back(kept ? "The update of " + name + " is refused, and its copy waits whole to be refused again at the next start: it is in use (Windows error " +
+                                               std::to_string(kept) + "). " + other.what()
+                                         : "The update of " + name + " was dropped: " + other.what());
+                    continue;
+                }
+                if (!MoveFileExW(target.c_str(), aside.c_str(), MOVEFILE_WRITE_THROUGH)) {
+                    lines.push_back("The update of " + name + " waits: its folder is in use (Windows error " + std::to_string(GetLastError()) + ").");
+                    continue;
+                }
             }
             if (!MoveFileExW(copy.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) {
                 const auto code = GetLastError();

@@ -12,8 +12,8 @@
 namespace dingosdk::plugins {
 namespace {
 // What each permission opens, where it is not plain from its name: "skater.control" the skater's
-// push (with push_wait / push_reset), hold, flip speed (reskate.skater.flip_speed) and the competition's
-// stock physics (reskate.physics);
+// push (with push_wait / push_reset), hold, flip speed (reskate.skater.flip_speed), its sounds (surface_sound,
+// air_sounds, foot_sounds) and the competition's stock physics (reskate.physics);
 // "camera" the free and pad-flown cameras and the Bone Cam (reskate.skater.bone_cam);
 // "session.read" spectating, the session's world (reskate.session.world) and what other players wear
 // (reskate.session.outfit); "session.skaters" also hiding other players, or some of their items
@@ -36,8 +36,20 @@ namespace {
 // "world.raycast". "world.physics.reuse" needs "world.physics" too and lets create re-activate
 // a body this same VM instance parked, with identical capsules, mass and inertia, instead of
 // spending another of the process's native allocations; it grants no slot choice, mask, force or
-// other owner's body. A manifest's "resident" list and "variants" are the merge's
+// other owner's body. "world.physics.follow" needs "world.physics" and "skater.teleport" (a body can
+// take the skater anywhere it goes) and lets follow(body, attachment) carry the local skater with one
+// of its active bodies for 500 ms after each accepted call, offline only, and stop_follow end it. One
+// follow per process. A refused or ended follow names one reason: busy, not_ready, focus_lost,
+// menu_open, debug_control, teleporting, not_on_foot, body_unavailable or expired. not_ready covers no
+// level running or a level loading, a multiplayer session or lobby, a throwdown, competition stock
+// physics, another writer of the skater's motion and a menu state not yet known. The skater must be on
+// foot and not ragdolled: on the board or in a bail the answer is not_on_foot. It never parks or
+// releases a body. A manifest's "resident" list and "variants" are the merge's
 // (Engine/Vfs/mod_list.h ResidentAssets, Variants), not the plugin host's.
+// "input.lease" reserves one observed XInput source for bounded passive reads
+// and renewal. It neither captures/changes reports nor controls a native actor.
+// "input.capture", together with "input.lease", captures one selected stream
+// until its bounded neutral-release duty is resolved; it grants no actor control.
 // "objects.physics" lets the plugin claim its own local park placements (at most 32, offline only)
 // and make them fall, roll and be knocked over (reskate.objects.physics, velocity, pose, motion;
 // Extension/Objects/placement_physics.h); a claimed object's moved pose is never saved to the park.
@@ -47,16 +59,59 @@ namespace {
 // skate.'s score HUD (reskate.hud.score_line, Extension/UI/score_line_hud.h): display only, from a
 // model of the SDK's own, never the game's score, challenges or progression. It stands apart from
 // "hud" so plugins approved for "hud" are not given a new thing on screen without being asked.
+// "screen.shader" runs the plugin's own pixel shader over the finished frame (reskate.screen.shader,
+// Extension/UI/Overlay/screen_shader.h): its only output is the picture, and ReSkate times it on the GPU and turns
+// it off when it takes too long. It stands apart from "overlay": it is code of the plugin's own on the GPU.
+// "world.shader" runs the plugin's own pixel shader in the game's lit picture of the world, before its UI, with the
+// world's depth, the camera and the plugin's data (reskate.world.shader, Extension/UI/Overlay/world_shader.h); the
+// same watch on the GPU, and its only output is the picture.
+// "world.sets" places the game's own set pieces (reskate.entities.piece; Extension/World/world_entities.h
+// set_piece): a character light rig or a menu backdrop, for the plugin's own player only, at most 8.
+// Only prefabs under lighting/prefabs/ and the presentation backgrounds: never a gameplay, store or
+// progression prefab.
+// "skater.copy" draws a copy of the local skater somewhere else (reskate.skater.copy;
+// Extension/Multiplayer/Session/skater_copy.h): this game's alone, never in a session, nothing sent.
 // "replay" grants nothing yet: no API checks it. It stays known so a manifest that lists it still
 // loads (an unknown permission refuses the whole manifest).
-constexpr std::array<std::string_view, 65> permissions{
-    "console", "storage", "overlay", "menu", "ui.screen", "input", "input.write", "hud", "events.tricks", "events.skater",
+constexpr std::array<std::string_view, 75> permissions{
+    "console", "storage", "overlay", "menu", "ui.screen", "input", "input.lease", "input.capture", "input.write", "hud", "events.tricks", "events.skater",
     "skater.read", "skater.teleport", "skater.control", "skater.animation", "trainer", "camera",
-    "world.raycast", "world.vehicles", "world.physics", "world.physics.observe", "world.physics.reuse", "world.objects", "world.entities", "world.environment", "world.ai", "travel", "session.read",
+    "world.raycast", "world.vehicles", "world.physics", "world.physics.observe", "world.physics.reuse", "world.physics.follow", "world.objects", "world.entities", "world.environment", "world.ai", "travel", "session.read",
     "session.skaters", "session.nametags", "net.session", "net.http", "voice.control", "chat.read",
     "chat.send", "chat.local", "chat.commands", "server", "server.parks", "throwdowns", "replay", "music", "progression.read", "settings.read", "audio.ui", "audio", "outfit", "board", "mods.read",
     "events.physics", "game.speed", "files", "variants", "settings.write", "room", "capture", "effects", "events.physics.geometry", "viewmodel", "strings", "outfit.stand_ins",
-    "objects.physics", "marker.read", "ui.models", "hud.score", "effects.game"};
+    "objects.physics", "marker.read", "ui.models", "hud.score", "effects.game", "screen.shader", "world.shader", "world.sets", "skater.copy",
+    "files.folders", "music.listen", "game.listen"};
+// "files.folders" reads and writes files in folders beside the game that the manifest's "folders" names
+// (reskate.files with "<folder>:<path>"): for files a player keeps, shares or brings from another tool,
+// where a data folder under Mods would hide them. Never one of the game's or ReSkate's own folders.
+// "music.listen" reads the music as the game plays it (the station's, else the game's own songs), analysed
+// (reskate.music.levels, spectrum, beat and samples, and the beat and onset events; Extension/Music/music_listen.h):
+// its loudness, spectrum and beat, and a short snapshot of its wave, never enough of the sound to keep the song.
+// Apart from "music" (which song, and its controls), so a player sees which plugins analyse their music.
+// "game.listen" reads all of the game's sound as it is played, other players' voice chat included, analysed
+// (reskate.audio.levels, spectrum and beat, and the audio_beat and audio_onset events;
+// Extension/Music/game_listen_runtime.h): its loudness, a spectrum of no more than 16 bands, and its beat and
+// onsets. Never the sound itself, as voice chat is in it.
+}
+
+bool granted_folder_name(std::string_view name) noexcept {
+    if (name.empty() || name.size() > 64 || name.front() == '.' || name.front() == ' ' || name.back() == '.' || name.back() == ' ') return false;
+    std::string lower;
+    for (const char c : name) {
+        const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '.' || c == '_' || c == '-';
+        if (!plain) return false;
+        lower += static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+    }
+    if (lower.find("..") != std::string::npos) return false;
+    // The game's and ReSkate's own, and what Windows keeps for devices.
+    static constexpr std::array<std::string_view, 25> kept{"data", "mods", "moddata", "logs", "patch", "update", "__installer", "support", "engine",
+        "core", "win32", "win64", "easyanticheat", "eaanticheat", "installer", "reskate", "plugins", "crashes", "cache", "profiles",
+        "con", "prn", "aux", "nul", "steam_settings"};
+    const auto base = std::string_view(lower).substr(0, lower.find('.'));
+    if (std::find(kept.begin(), kept.end(), lower) != kept.end() || std::find(kept.begin(), kept.end(), base) != kept.end()) return false;
+    if (base.size() == 4 && (base.starts_with("com") || base.starts_with("lpt")) && base[3] >= '0' && base[3] <= '9') return false;
+    return true;
 }
 
 bool known_permission(std::string_view name) noexcept {
@@ -80,6 +135,22 @@ std::string safe_relative_path(std::string_view path) {
         start = end + 1;
     }
     return std::string(path);
+}
+
+bool names_a_device(std::string_view path) noexcept {
+    std::size_t start = 0;
+    while (start <= path.size()) {
+        const auto end = std::min(path.find('/', start), path.size());
+        // (What comes before a name's first dot is what Windows looks at.)
+        const auto base = path.substr(start, std::min(path.find('.', start), end) - start);
+        const auto begins = [&](std::string_view word) {
+            return std::equal(word.begin(), word.end(), base.begin(), [](char w, char c) { return (c >= 'A' && c <= 'Z' ? c + 32 : c) == w; });
+        };
+        if (base.size() == 3 && (begins("con") || begins("prn") || begins("aux") || begins("nul"))) return true;
+        if (base.size() == 4 && (begins("com") || begins("lpt")) && base[3] >= '0' && base[3] <= '9') return true;
+        start = end + 1;
+    }
+    return false;
 }
 
 const char* side_name(Side side) noexcept {
@@ -134,6 +205,10 @@ Manifest parse_manifest(std::string_view text) {
         throw std::runtime_error("events.physics.geometry also needs the events.physics permission");
     if (result.permissions.contains("world.physics.reuse") && !result.permissions.contains("world.physics"))
         throw std::runtime_error("world.physics.reuse also needs the world.physics permission");
+    if (result.permissions.contains("world.physics.follow") && !result.permissions.contains("world.physics"))
+        throw std::runtime_error("world.physics.follow also needs the world.physics permission");
+    if (result.permissions.contains("world.physics.follow") && !result.permissions.contains("skater.teleport"))
+        throw std::runtime_error("world.physics.follow also needs the skater.teleport permission");
     if (result.permissions.contains("effects.game") && !result.permissions.contains("effects"))
         throw std::runtime_error("effects.game also needs the effects permission");
     if (json.contains("effects")) {
@@ -173,6 +248,17 @@ Manifest parse_manifest(std::string_view text) {
         if (!result.domains.empty() && !result.permissions.contains("net.http"))
             throw std::runtime_error("\"domains\" is for web requests: add the \"net.http\" permission too");
     }
+    if (json.contains("folders")) {
+        const auto& list = json.at("folders");
+        if (!list.is_array() || list.size() > 4) throw std::runtime_error("\"folders\" must be a list of at most 4 folder names");
+        for (const auto& item : list) {
+            if (!item.is_string() || !granted_folder_name(item.string()))
+                throw std::runtime_error("\"folders\" names folders beside the game: 1 to 64 letters, digits, spaces, . _ and -, and none of the game's or ReSkate's own");
+            if (std::find(result.folders.begin(), result.folders.end(), item.string()) == result.folders.end()) result.folders.push_back(item.string());
+        }
+        if (!result.folders.empty() && !result.permissions.contains("files.folders"))
+            throw std::runtime_error("\"folders\" keeps files beside the game: add the \"files.folders\" permission too");
+    }
     if (json.contains("content")) {
         const auto& list = json.at("content");
         if (!list.is_array() || list.size() > 8) throw std::runtime_error("\"content\" must be a list of at most 8 folder names");
@@ -188,7 +274,40 @@ Manifest parse_manifest(std::string_view text) {
         if (!result.content.empty() && !result.permissions.contains("mods.read"))
             throw std::runtime_error("\"content\" reads other mods' folders: add the \"mods.read\" permission too");
     }
+    // Fonts for its drawn texts. No permission of their own: a text is drawn under the permission
+    // drawing needs already. (That each is a file is check_manifest_files's, which has the folder.)
+    if (json.contains("fonts")) {
+        const auto& list = json.at("fonts");
+        if (!list.is_array() || list.size() > maximum_fonts) throw std::runtime_error("\"fonts\" must be a list of at most 8 font files");
+        for (const auto& item : list) {
+            if (!item.is_string()) throw std::runtime_error("\"fonts\" must be a list of font files, such as \"fonts/Display-Regular.ttf\"");
+            const auto path = safe_relative_path(item.string());
+            if (path.empty())
+                throw std::runtime_error("\"" + item.string() + "\" in \"fonts\" must be a path inside the mod folder, with / between folders and no ..");
+            std::string lower = path;
+            for (auto& c : lower) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+            if (!lower.ends_with(".ttf") && !lower.ends_with(".otf")) throw std::runtime_error("\"" + path + "\" in \"fonts\" must be a .ttf or .otf file");
+            if (std::find(result.fonts.begin(), result.fonts.end(), path) == result.fonts.end()) result.fonts.push_back(path);
+        }
+    }
     return result;
+}
+
+std::string check_manifest_files(const Manifest& manifest, const std::filesystem::path& directory) {
+    std::error_code code;
+    const auto root = std::filesystem::weakly_canonical(directory, code);
+    for (const auto& font : manifest.fonts) {
+        const auto file = directory / std::filesystem::path(font);
+        const auto missing = "\"" + font + "\" in \"fonts\" is not a file in the mod folder";
+        if (code || !std::filesystem::is_regular_file(file, code) || code) return missing;
+        // (Once more with links and junctions followed, as a path a plugin names is checked.)
+        const auto inside = std::filesystem::weakly_canonical(file, code).lexically_relative(root);
+        if (code || inside.empty() || *inside.begin() == "..") return missing;
+        const auto size = std::filesystem::file_size(file, code);
+        if (code || size == 0) return "\"" + font + "\" in \"fonts\" cannot be read";
+        if (size > maximum_font_bytes) return "\"" + font + "\" in \"fonts\" is larger than 8 MB";
+    }
+    return {};
 }
 
 namespace {

@@ -6,12 +6,17 @@
 #include "Engine/Resource/bundle_ref_table.h"
 #include "Engine/Resource/ebx_merge.h"
 #include "Engine/Resource/ebx_writer.h"
+#include "Engine/Resource/mesh_variation_merge.h"
+#include "Engine/Resource/shader_block_depot.h"
 #include "Engine/Resource/shader_lookup.h"
 #include "Engine/Core/Platform/path_text.h"
 
+#include <memory>
 #include <algorithm>
 #include <functional>
+#include <cstdio>
 #include <map>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -456,7 +461,7 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
     std::map<std::string, fb::TocDocument, std::less<>> baseHolder;
     const fb::TocDocument* base{};
     std::error_code error;
-    if (fs::is_regular_file(baseToc, error) && !error) {
+    if (fs::is_regular_file(long_path(baseToc), error) && !error) {
         baseHolder.emplace(relative, fb::read_toc(read_file(baseToc)));
         base = &baseHolder.at(relative);
     }
@@ -508,6 +513,17 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
     for (const auto& [name, versions] : overrides.changed) changedNames.insert(name_hash(name));
     for (const auto& [name, versions] : overrides.scripts) scriptNames.insert(name_hash(name));
 
+    // The name the catalog knows the mod in the folder `root` by, which MergeReport::problems and
+    // ::conflicts are keyed by. A variant's folder (Mods/<Owner>/<variants folder>/<variant>) is
+    // named for the variant alone, and the catalog calls it <Owner>#<variant>: filed under its
+    // folder's name, a variant's problem was never found and the variant was not left out.
+    // `root` is a source's own (Contribution::root points at it, as absorb gets it).
+    const auto catalog_name = [&](const fs::path& root) {
+        for (const auto& source : sources)
+            if (&source.root == &root && source.mod) return source.mod->name;
+        return path_utf8(root.filename());
+    };
+
     // `tocChunks`: the chunks the copy's own TOC lists, which a texture streams its mips from.
     const auto absorb = [&](const fb::TocBundle& bundle, const ArchivePlacement* placement,
                             bool isBase, const fs::path& root, const std::set<fb::Guid>* tocChunks, const Mod* contributor) {
@@ -515,7 +531,10 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
         auto region = fb::read_bundle_region(bundle.region);
         const auto provider = providers.find(key);
         const auto shared = provider != providers.end() && provider->second > 1;
-        const auto modName = isBase ? std::string("base") : path_utf8(root.filename());
+        // The catalog's name for this copy's mod (catalog_name), which everything the merge keeps
+        // or reports of a mod goes by: problems and conflicts, the asset overrides (AssetOverride::mod,
+        // AssetAddition::mod), the material grid's renumbering and the scan cache.
+        const auto modName = isBase ? std::string("base") : catalog_name(root);
         // The bundle holding the live material grid is rebuilt to carry the
         // combined one, and a mod whose surfaces moved has its collision
         // renumbered; both need the asset list even where one mod ships it.
@@ -1146,8 +1165,11 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                 if (entry.asset.kind != fb::AssetKind::chunk && !rewritten && previous.mod &&
                     previous.mod != owner && previous.asset.sha1 != entry.asset.sha1 &&
                     !known.shipped) {
-                    auto& [count, example] = replaced[*previous.mod];
-                    if (!count++) example = entry.asset.name;
+                    // (Mesh variation databases are combined further down, not replaced.)
+                    if (entry.asset.kind != fb::AssetKind::ebx || !fb::ebx::variation_database_name(entry.asset.name)) {
+                        auto& [count, example] = replaced[*previous.mod];
+                        if (!count++) example = entry.asset.name;
+                    }
                     state.displaced.emplace_back(entry.slot, previous.asset.sha1);
                 }
                 // Whichever version is kept, it is still the chunk the game lists there.
@@ -1187,6 +1209,70 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                     {gameRoot});
             };
             HeldAssets held(state, decode);
+            // The mesh variation databases mods give one name in this bundle, combined entry by
+            // entry; false when it is not one or fewer than two mods changed it, for the rest of
+            // the merge to treat as any other document.
+            const auto combine_variations = [&](Asset& entry, const auto& copies, const Contribution* baseCopy,
+                                                const auto& read) {
+                // One copy per content, the last absorbed (the highest mod's) of those alike.
+                std::vector<const Contribution*> mods;
+                for (const auto& contribution : copies) {
+                    if (contribution.base || (baseCopy && contribution.sha1 == baseCopy->sha1)) continue;
+                    std::erase_if(mods, [&](const Contribution* other) { return other->sha1 == contribution.sha1; });
+                    mods.push_back(&contribution);
+                }
+                if (mods.size() < 2) return false;
+                const auto mod_of = [&](const Contribution* copy) { return catalog_name(*copy->root); };
+                try {
+                    std::optional<fb::ebx::Document> game;
+                    if (baseCopy) game = fb::ebx::read_document(read(*baseCopy));
+                    std::vector<fb::ebx::Document> documents;
+                    for (const auto* copy : mods) documents.push_back(fb::ebx::read_document(read(*copy)));
+                    if ((game && !fb::ebx::variation_database(*game)) ||
+                        !std::ranges::all_of(documents, [](const fb::ebx::Document& document) {
+                            return fb::ebx::variation_database(document); }))
+                        return false;
+                    std::vector<const fb::ebx::Document*> pointers;
+                    for (const auto& document : documents) pointers.push_back(&document);
+                    const auto merged = fb::ebx::merge_variation_databases(game ? &*game : nullptr, pointers);
+                    for (const auto& left : merged.left)
+                        report.notes.push_back(mod_of(mods[left.copy]) + ": " + entry.asset.name +
+                            ": its mesh entries could not be put into the merged database (" + left.why +
+                            "), so its props are drawn invisible");
+                    // Whose props draw with another mod's materials: one entry per mesh to the game.
+                    std::map<std::pair<std::size_t, std::size_t>, std::pair<std::size_t, std::string>> clashes;
+                    for (const auto& clash : merged.clashes) {
+                        auto& [count, example] = clashes[{clash.lost, clash.kept}];
+                        if (!count++) example = clash.mesh;
+                    }
+                    for (const auto& [pair, clash] : clashes)
+                        report.notes.push_back(mod_of(mods[pair.first]) + ": " + entry.asset.name + ": " +
+                            std::to_string(clash.first) + " mesh entry(ies) that " + mod_of(mods[pair.second]) +
+                            " gives other materials, e.g. the mesh " + clash.second + "; the merged database keeps " +
+                            mod_of(mods[pair.second]) + "'s");
+                    auto rebuilt = fb::ebx::write_document(merged.document);
+                    if (auto repaired = fb::ebx::repair_type_fixups(rebuilt)) rebuilt = std::move(repaired->bytes);
+                    const auto placement = store.write(state.manifestChunk, manifestArchive, fb::encode_cas(rebuilt, {gameRoot}));
+                    entry.file = placement;
+                    entry.asset.sha1 = sha1_of(rebuilt);
+                    entry.asset.originalSize = rebuilt.size();
+                    used.emplace(placement.location.installChunk, placement.location.archive);
+                    std::string names;
+                    for (const auto* copy : mods) names += (names.empty() ? "" : ", ") + mod_of(copy);
+                    report.notes.push_back(entry.asset.name + ": combined the mesh variation databases of " +
+                        std::to_string(mods.size()) + " mods (" + names + "): " + std::to_string(merged.entries) +
+                        " mesh entries, " + std::to_string(merged.added) + " brought in from " +
+                        (game ? "the mods" : "mods below the highest") +
+                        (game ? ", " + std::to_string(merged.changed) + " of the game's changed" : std::string()) +
+                        (merged.clashes.empty() ? std::string() : ", " + std::to_string(merged.clashes.size()) + " disagreed"));
+                    ++report.mergedAssets;
+                } catch (const std::exception& failure) {
+                    report.notes.push_back(entry.asset.name + ": kept " + (entry.mod ? *entry.mod + "'s" : std::string("one mod's")) +
+                        " mesh variation database whole, the others could not be combined with it (" + failure.what() +
+                        "); the other mods' props are drawn invisible");
+                }
+                return true;
+            };
             // Two mods rewriting one EBX asset is the case layering can never
             // answer: whichever copy wins, the other mod's additions are gone.
             // Combining the documents is the only shape that keeps both.
@@ -1199,12 +1285,21 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                 // other mods' items pointing at presets the game cannot find.
                 const auto refTable = entry.asset.kind == fb::AssetKind::resource &&
                     fb::bundle_ref::is_table(entry.asset.name);
-                if (entry.asset.kind != fb::AssetKind::ebx && !shaderTable && !refTable) continue;
+                // A material key resolves only when a depot of its bundle has its row: mods that
+                // each add materials to one of the game's depots need every one of their rows.
+                const auto depot = entry.asset.kind == fb::AssetKind::resource &&
+                    entry.asset.resourceType == fb::shader_depot::resourceType;
+                if (entry.asset.kind != fb::AssetKind::ebx && !shaderTable && !refTable && !depot) continue;
                 const auto& copies = state.slots[entry.slot].history;
                 if (copies.empty()) continue;
                 const Contribution* baseCopy{};
                 for (const auto& contribution : copies)
                     if (contribution.base) { baseCopy = &contribution; break; }
+                // A level's mesh variation database: every prop mod adds one under the same name,
+                // and a mesh without an entry in it is drawn invisible (mesh_variation_merge.h).
+                if (entry.asset.kind == fb::AssetKind::ebx && fb::ebx::variation_database_name(entry.asset.name) &&
+                    combine_variations(entry, copies, baseCopy, decode))
+                    continue;
                 if (!baseCopy) continue;
                 // Both mods rebuild the whole bundle, so only the assets whose
                 // content actually moved away from the base are contested.
@@ -1231,6 +1326,11 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                         for (std::size_t index = 0; index < editBytes.size(); ++index)
                             tables.push_back({editBytes[index], edits[index]->resourceMeta});
                         const auto table = fb::bundle_ref::merge({baseBytes, baseCopy->resourceMeta}, tables);
+                        // A copy that could not be used leaves its mod's items without presets: that mod
+                        // is left out (MergeReport::problems), not the others that changed the table.
+                        for (const auto& refused : table.refused)
+                            report.problems[catalog_name(*edits[refused.edit]->root)].push_back(
+                                entry.asset.name + ": this mod's copy cannot be used (" + refused.why + ")");
                         if (!table.added) continue;
                         rebuilt = table.resource;
                         rebuiltMeta = table.resourceMeta;
@@ -1247,9 +1347,39 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                             if (!count++) example = clash.path + " and " + clash.holder;
                         }
                         for (const auto& [index, clash] : shadowed)
-                            report.notes.push_back(path_utf8(edits[index]->root->filename()) + ": " +
+                            report.notes.push_back(catalog_name(*edits[index]->root) + ": " +
                                 std::to_string(clash.first) + " preset(s) share a short name with another mod's, e.g. " +
                                 clash.second + "; they are registered by their full path only");
+                    } else if (depot) {
+                        std::vector<fb::shader_depot::Resource> depots;
+                        for (std::size_t index = 0; index < editBytes.size(); ++index)
+                            depots.push_back({editBytes[index], edits[index]->resourceMeta});
+                        const auto table = fb::shader_depot::merge({baseBytes, baseCopy->resourceMeta}, depots);
+                        if (!table.added && !table.changed && table.clashes.empty()) continue;
+                        rebuilt = table.depot.resource;
+                        rebuiltMeta = table.depot.resourceMeta;
+                        what = std::to_string(table.added) + " material row(s) added, " + std::to_string(table.changed) +
+                               " of the game's changed";
+                        if (!table.clashes.empty()) what += ", " + std::to_string(table.clashes.size()) + " disagreed";
+                        const auto mod_name = [&](std::size_t index) { return catalog_name(*edits[index]->root); };
+                        // Whose materials draw with another mod's parameters: the key is one key to the game.
+                        std::map<std::pair<std::size_t, std::size_t>, std::pair<std::size_t, std::uint64_t>> clashes;
+                        for (const auto& clash : table.clashes) {
+                            auto& [count, example] = clashes[{clash.earlier, clash.later}];
+                            if (!count++) example = clash.key;
+                        }
+                        for (const auto& [pair, clash] : clashes) {
+                            char key[19]{};
+                            std::snprintf(key, sizeof(key), "0x%016llx", static_cast<unsigned long long>(clash.second));
+                            report.notes.push_back(mod_name(pair.first) + ": " + entry.asset.name + ": " + std::to_string(clash.first) +
+                                " material key(s) that " + mod_name(pair.second) + " gives other parameters, e.g. " + key +
+                                "; the merged depot keeps " + mod_name(pair.second) + "'s, and " + mod_name(pair.first) +
+                                "'s materials of those keys draw with them");
+                            conflict(report, mod_name(pair.second), mod_name(pair.first), entry.asset.name);
+                        }
+                        if (table.identityClashes)
+                            report.notes.push_back(entry.asset.name + ": " + std::to_string(table.identityClashes) +
+                                " parameter block(s) of different content share an identity; the game keeps the first it loads");
                     } else if (shaderTable) {
                         // Texture rows use the stock union. Program rows must
                         // address the graph already selected for this bundle.
@@ -1265,6 +1395,8 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                         const auto* selected = retained;
                         auto retainedBytes = decode(*retained);
                         const fb::shader::Table stockTable{baseBytes, baseCopy->resourceMeta};
+                        // Which edits' own programs may be brought into the retained graph (below).
+                        const auto importable = std::make_unique<bool[]>(edits.size());
                         if (entry.asset.resourceType == fb::shader::programLookupType) {
                             // Apply identical ownership checks to the winning and
                             // lower-priority custom graphs. Unproved custom heaps
@@ -1317,19 +1449,44 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                                     break;
                                 }
                             }
+                            // Every other mod with programs of its own that passes the same checks
+                            // (the bundle keeps its compiled programs as it ships them) has them
+                            // brought into the retained graph, rather than its materials left out:
+                            // a plugin's wall beside a map with shaders of its own (2026-11-16).
+                            for (std::size_t i = 0; i < edits.size(); ++i) {
+                                const fb::shader::Table candidate{editBytes[i], edits[i]->resourceMeta};
+                                importable[i] = edits[i] != retained && !fb::shader::same_program_graph(candidate, stockTable) &&
+                                                usable(candidate, edits[i]);
+                            }
                         }
                         const fb::shader::Table baseTable =
                             entry.asset.resourceType == fb::shader::programLookupType
                                 ? fb::shader::Table{retainedBytes, retained->resourceMeta}
                                 : fb::shader::Table{baseBytes, baseCopy->resourceMeta};
                         const auto table = entry.asset.resourceType == fb::shader::programLookupType
-                            ? fb::shader::merge_program_lookup(baseTable, tables, {baseBytes, baseCopy->resourceMeta})
+                            ? fb::shader::merge_program_lookup(baseTable, tables, {baseBytes, baseCopy->resourceMeta},
+                                                               {importable.get(), edits.size()})
                             : fb::shader::merge_texture_lookup(baseTable, tables);
-                        if (table.outside)
+                        if (table.imported)
+                            report.notes.push_back(entry.asset.name + ": " + std::to_string(table.imported) +
+                                " shader program(s) of other mods brought into the bundle's shader database");
+                        if (table.outside) {
+                            // Whose programs the bundle keeps, and whose it could not take: a material
+                            // left out is drawn by nothing, and this is the one line that says why
+                            // (a plugin's wall that never showed, 2026-11-16).
+                            std::string whose = retained->base ? "the game's own" : catalog_name(*retained->root) + "'s";
+                            std::string others;
+                            if (entry.asset.resourceType == fb::shader::programLookupType)
+                                for (std::size_t i = 0; i < edits.size(); ++i)
+                                    if (edits[i] != retained && !fb::shader::same_program_graph({editBytes[i], edits[i]->resourceMeta}, baseTable) &&
+                                        !fb::shader::same_program_graph({editBytes[i], edits[i]->resourceMeta}, stockTable))
+                                        others += (others.empty() ? "" : ", ") + catalog_name(*edits[i]->root);
                             report.notes.push_back(entry.asset.name + ": " + std::to_string(table.outside) +
                                 " material row(s) left out: their graph or indices do not match the retained "
-                                "bundle shader database");
-                        if (!table.added && !table.removed && retained == selected) {
+                                "bundle shader database (it keeps " + whose + " shader programs" +
+                                (others.empty() ? "" : "; with programs of their own and not kept: " + others) + ")");
+                        }
+                        if (!table.added && !table.removed && !table.imported && retained == selected) {
                             if (table.conflicts) report.notes.push_back(entry.asset.name + ": " + std::to_string(table.conflicts) +
                                 " material row(s) disagreed; retained graph rows win");
                             continue;
@@ -1386,7 +1543,7 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                         fb::ebx::MergeSummary summary;
                         auto combined = fb::ebx::merge_documents(baseDocument, pointers, &summary,
                                                                  itemList ? inBundle : notReplaced);
-                        const auto mod_of = [&](std::size_t edit) { return path_utf8(edits[edit]->root->filename()); };
+                        const auto mod_of = [&](std::size_t edit) { return catalog_name(*edits[edit]->root); };
                         if (summary.dropped.empty() && !summary.instances && !summary.arrayEntries) {
                             // One mod's copy with nothing to leave out stays as that mod wrote it.
                             if (edits.size() < 2) continue;
@@ -1397,7 +1554,7 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                             // Values changed in place combine; when that is not all of
                             // some mod's change, the copy already kept stays whole, and
                             // the others' changes to it are not in the game.
-                            if (!summary.values || !summary.exact()) {
+                            if (!summary.changed() || !summary.exact()) {
                                 std::set<std::string> others;
                                 for (std::size_t index = 0; index < edits.size(); ++index)
                                     if (edits[index]->sha1 != entry.asset.sha1) others.insert(mod_of(index));
@@ -1418,6 +1575,8 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                         what = std::to_string(summary.instances) + " instance(s), " +
                                std::to_string(summary.arrayEntries) + " list entries";
                         if (summary.values) what += ", " + std::to_string(summary.values) + " changed value(s)";
+                        if (summary.entries) what += ", " + std::to_string(summary.entries) + " entries put into or taken out of inner lists";
+                        if (summary.taken) what += ", " + std::to_string(summary.taken) + " instance(s) taken whole";
                         if (summary.contested) what += ", " + std::to_string(summary.contested) + " disagreed";
                         if (summary.repeated)
                             what += ", " + std::to_string(summary.repeated) + " repeated entry(ies) listed once";
@@ -1478,7 +1637,7 @@ fb::TocDocument combine(const fs::path& baseToc, const fs::path& baseRoot,
                     if (entry.mod && !content)
                         for (const auto& contribution : copies)
                             if (!contribution.base && contribution.sha1 != baseCopy->sha1 && contribution.sha1 != entry.asset.sha1)
-                                conflict(report, *entry.mod, path_utf8(contribution.root->filename()), entry.asset.name);
+                                conflict(report, *entry.mod, catalog_name(*contribution.root), entry.asset.name);
                 }
             }
 
