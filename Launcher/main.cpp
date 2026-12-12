@@ -1,9 +1,13 @@
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Debug/trace.h"
 #include "Engine/Core/Platform/game_instance.h"
+#include "Engine/Core/Platform/user_data_paths.h"
+#include "Engine/Vfs/initfs.h"
+#include "Engine/Vfs/mod_list.h"
 #include "crash_reporter.h"
 #include "gui.h"
 #include "launch.h"
+#include "mod_manager.h"
 
 #include <Windows.h>
 #include <shellapi.h>
@@ -90,6 +94,17 @@ void run_headless(const app::Session& session, std::vector<std::wstring> argumen
             "Open ReSkateLauncher.exe without --no-gui to download it from Steam.");
     if (dingosdk::game_instance::running(session.paths.directory))
         throw std::runtime_error("Skate is already running from this folder. Close it before starting it again.");
+    // The updates and uninstalls the game's Mod Manager left for the next start (mod_manager.h),
+    // made here as Play makes them, in the Mods folder of the data folder this launch gives the game.
+    try {
+        const auto mods = dingosdk::initfs::data_directory(session.paths.directory, options.game_arguments) /
+            dingosdk::mods::mods_folder;
+        for (const auto& line : dingosdk::launcher_mods::apply_pending(mods))
+            dingosdk::logging::write(Level::info, Channel::launcher, line);
+    } catch (const std::exception& exception) {
+        dingosdk::logging::log(Level::warning, Channel::launcher,
+            "Mod changes waiting from the game could not be made: {}", exception.what());
+    }
     app::start_game(session, options);
 }
 
@@ -165,6 +180,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     int result = 0;
     fs::path logs;
     try {
+        // A separate user-data root comes first: everything below reads or writes there.
+        dingosdk::user_data::consume_development_root_option(arguments);
+        dingosdk::user_data::initialize_development_root();
         std::string log_level = "info";
         if (headless) log_level = dingosdk::launcher::parse_launch_options(
             [&] { auto copy = arguments; take_flag(copy, L"--no-update"); take_flag(copy, L"--reskate-updated"); return copy; }()).log_level;

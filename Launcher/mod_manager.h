@@ -8,6 +8,10 @@
 #include <string>
 #include <vector>
 
+namespace dingosdk::mods {
+struct ModList;
+}
+
 // The launcher's side of the Mods folder: installing mods from a .zip or a
 // folder, and removing them. Order and enabled state live in mods.json
 // (Engine/Vfs/mod_list.h), which the runtime reads when the game starts.
@@ -23,6 +27,15 @@ struct AlreadyInstalled : std::runtime_error {
     explicit AlreadyInstalled(std::string folder)
         : std::runtime_error("A mod named \"" + folder + "\" is already installed."), name(std::move(folder)) {}
     std::string name;
+};
+
+// Thrown when the folder a package goes into holds another package. Folder names are cut to 64
+// characters (mods::maximum_mod_name), so two Thunderstore packages whose names start alike are given
+// the same folder (thunderstore::folder_for). Nothing is replaced: the installed package stays as it was.
+// An update put aside for the next start is checked when it is put aside (install_later) and again at that
+// start (apply_pending), where it is deleted rather than thrown.
+struct OtherPackageInstalled : std::runtime_error {
+    using std::runtime_error::runtime_error;
 };
 
 using Progress = std::function<void(float fraction)>;
@@ -46,8 +59,9 @@ struct InstallOptions {
 // CHANGELOG.md at the top of a package are copied in when the mod sits one
 // folder deeper. A top-level mod takes the archive's name without a trailing
 // version ("Team-Map-1.0.0.zip" installs as Team-Map). With `replace`, an
-// installed mod of the same name is deleted for good once the new copy is in. Throws a
-// user-facing message; a failed or cancelled install leaves the Mods folder as it was.
+// installed mod of the same name is deleted for good once the new copy is in, unless its folder
+// name is cut to the limit and its manifest.json names another package (OtherPackageInstalled).
+// Throws a user-facing message; a failed or cancelled install leaves the Mods folder as it was.
 std::string install(const std::filesystem::path& mods_root, const std::filesystem::path& source, bool replace,
                     const Progress& progress, const std::atomic<bool>& cancel, const InstallOptions& options = {});
 
@@ -58,6 +72,42 @@ void remove(const std::filesystem::path& mods_root, const std::string& name);
 // the first that will not go, or is no mod folder here: returns the ones that went, in the order
 // given, and `failure` says why it stopped (empty when all went). Does not throw for those.
 std::vector<std::string> remove_many(const std::filesystem::path& mods_root, const std::vector<std::string>& names, std::string& failure);
+
+// A folder in the Mods folder holding a mod the game passes by without a word. mods::scan_mods
+// lists only a folder whose name it takes (mods::valid_mod_name) and that holds a file of its own
+// or a parks folder, so a name with an accent, "&" or "(1)" in it, a name over 64 characters, or a
+// mod unpacked into a folder of its own (Mods/Pack/Pack/layout.toc) is never seen. One unpacked
+// with a package's files at its top (Mods/Pack/manifest.json beside Mods/Pack/Pack/layout.toc) is
+// listed, but the game finds nothing there to load.
+struct SkippedFolder {
+    std::string folder;   // its name in the Mods folder (UTF-8)
+    std::string reason;   // why the game does not load it, for the player: "its name has "&", and ..."
+    std::string name;     // the folder fix_skipped moves the mod to
+    bool copy{};          // a folder of that name is in Mods already: this is most likely a second copy
+    // For a copy, the versions the two copies' manifest.json give (empty when one has none), and
+    // whether this one's is the newer: then replace_with_skipped is the way out, not remove_skipped.
+    std::string version, installed_version;
+    bool newer{};
+};
+// The folders in `list`'s Mods folder (mods::scan_mods) that it does not list, or lists with
+// nothing at their top for the game to load, and that hold game content (layout.toc,
+// reskate-levels.json, reskate-plugin.json or parks/<map>.park.json) within three folders of their
+// top: where install() would find a mod in them. ReSkate's own folders (a leading '.'), links, and
+// folders with nothing the game loads (a tool's saved data) are left out. By folder name. Never throws.
+std::vector<SkippedFolder> skipped_folders(const mods::ModList& list) noexcept;
+// Moves a skipped folder's mod to Mods/<name>, where the game loads it: the folder renamed, or the
+// mod's own folder moved out of it, with Thunderstore's package files from the top as install()
+// takes them. Nothing is copied or deleted: a folder left holding only empty folders is removed,
+// one holding anything else stays (when the mod takes its name, as "<folder> (rest)"). Returns the
+// new name. Throws a user-facing message, or AlreadyInstalled when a folder of that name is in Mods.
+std::string fix_skipped(const std::filesystem::path& mods_root, const std::string& folder);
+// For a skipped folder that is a second copy (SkippedFolder::copy): moves the installed copy to the
+// Recycle Bin, where it can be restored, and this one's mod to Mods/<name> as fix_skipped does.
+// Returns the name. Throws a user-facing message.
+std::string replace_with_skipped(const std::filesystem::path& mods_root, const std::string& folder);
+// Moves a skipped folder to the Recycle Bin, where it can be restored: a second copy of a mod that
+// is installed. Throws a user-facing message.
+void remove_skipped(const std::filesystem::path& mods_root, const std::string& folder);
 
 // Which mods a mod pack brought in: the dependencies a Thunderstore install of it downloaded that
 // were not installed before (theirs too), kept by the launcher in Mods/brought-in.json, pack folder
@@ -84,7 +134,9 @@ std::vector<std::string> orphaned_dependencies(const std::filesystem::path& mods
 // line. apply_pending makes them; the launcher calls it before each launch's merge.
 inline constexpr char pending_folder[] = ".reskate-pending";
 // Installs `source` as install() does, into the pending folder, and returns the mod's name. A
-// removal waiting for the same mod is dropped: the update is what was asked for last.
+// removal waiting for the same mod is dropped: the update is what was asked for last. A copy that
+// would replace another package (OtherPackageInstalled) is refused and does not wait; apply_pending
+// checks again at the start, as the folder can hold another package by then.
 std::string install_later(const std::filesystem::path& mods_root, const std::filesystem::path& source,
                           const Progress& progress, const std::atomic<bool>& cancel, const InstallOptions& options = {});
 // Marks Mods/<name> to be uninstalled at the next start, dropping an update waiting for it.
@@ -96,8 +148,11 @@ struct Pending {
 // What waits. A missing or unreadable folder is nothing; never throws.
 Pending pending(const std::filesystem::path& mods_root) noexcept;
 // Moves each waiting copy into place (the old copy deleted for good, as an update's is) and moves
-// each mod to remove to the Recycle Bin. What could not be done stays for the next try. Never
-// throws; returns what happened, a line each, for the log.
+// each mod to remove to the Recycle Bin. What could not be done stays for the next try, except a
+// copy whose folder now holds another package (OtherPackageInstalled): the installed package is left
+// as it was and the copy moved out of the queue, then deleted (kept whole, and refused again, only if
+// it cannot be moved). Never throws;
+// returns what happened, a line each, for the log.
 std::vector<std::string> apply_pending(const std::filesystem::path& mods_root) noexcept;
 
 // What the mods give the game's data, as one line: each mod that ships a layout, in load order, with

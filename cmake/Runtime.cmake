@@ -11,6 +11,8 @@ add_library(dingosdk_runtime SHARED
     Runtime/overlay_callbacks.cpp
     Runtime/console_bridge.cpp
     Runtime/menu_entry_hook.cpp
+    Extension/Input/native_input_source.cpp
+    Extension/Input/input_source_environment.cpp
     Engine/Game/Abi/native_data.cpp
     Extension/Console/commands.cpp
     Extension/Console/perf_commands.cpp
@@ -93,6 +95,8 @@ add_library(dingosdk_runtime SHARED
     Extension/Music/spotify_rows.cpp
     Extension/Music/app_audio_capture.cpp
     Extension/Music/music_inject.cpp
+    Extension/Music/music_listen_runtime.cpp
+    Extension/Music/game_listen_runtime.cpp
     Extension/World/mesh_unload_guard.cpp
     Extension/World/mesh_settings_guard.cpp
     Extension/World/shader_permutation_guard.cpp
@@ -152,6 +156,7 @@ add_library(dingosdk_runtime SHARED
     Extension/Rendering/plugin_effects.cpp
     Extension/Plugins/plugin_joystick.cpp
     Extension/Skater/skater_animation.cpp
+    Extension/Plugins/plugin_music.cpp
     Extension/Plugins/plugin_sound.cpp
     Extension/Skater/skater_events.cpp
     Extension/Skater/real_bails.cpp
@@ -159,6 +164,7 @@ add_library(dingosdk_runtime SHARED
     Extension/Skater/outfit_overlay.cpp
     Extension/Skater/layer_materials.cpp
     Extension/Skater/board_pose.cpp
+    Extension/Skater/animation_states.cpp
     Extension/Skater/skater_physics.cpp
     Extension/Skater/xray.cpp
     Extension/Skater/xray_render.cpp
@@ -276,6 +282,7 @@ add_library(dingosdk_runtime SHARED
     Extension/Travel/local_location_travel.cpp
     Extension/World/local_park_rotation.cpp
     Extension/World/local_world_layers.cpp
+    Extension/World/time_of_day_lighting.cpp
     Extension/World/visual_environment.cpp
     Extension/World/local_population_controls.cpp
     Extension/World/native_route_lookahead.cpp
@@ -291,6 +298,7 @@ add_library(dingosdk_runtime SHARED
     Extension/Progression/fixed_stop_entitlement_observation.cpp
     Extension/Progression/neighborhood_unlock_override.cpp
     Extension/Boot/user_data_redirect.cpp
+    Extension/Boot/offline_local_settings.cpp
     Extension/Boot/ea_app_block.cpp
     Extension/Boot/ea_service_block.cpp
     Extension/Boot/eadp_errors_arena.cpp

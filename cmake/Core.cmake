@@ -63,10 +63,13 @@ add_library(dingosdk_frostbite STATIC
     Engine/Resource/binary_io.cpp
     Engine/Resource/binary_bundle.cpp
     Engine/Resource/cas_codec.cpp
+    Engine/Resource/ebx_boxed.cpp
     Engine/Resource/ebx_document.cpp
     Engine/Resource/ebx_fixup_repair.cpp
     Engine/Resource/ebx_merge.cpp
     Engine/Resource/material_grid.cpp
+    Engine/Resource/mesh_variation_merge.cpp
+    Engine/Resource/shader_block_depot.cpp
     Engine/Resource/shader_lookup.cpp
     Engine/Resource/bundle_ref_table.cpp
     Engine/Resource/ebx_writer.cpp
@@ -91,7 +94,7 @@ endif()
 
 # Read access to the installed game's cas archives.
 add_library(dingosdk_game_archives STATIC Engine/Vfs/game_archives.cpp Engine/Vfs/game_bundles.cpp
-    Engine/Vfs/item_thumbnails.cpp Engine/Vfs/game_textures.cpp)
+    Engine/Vfs/item_thumbnails.cpp Engine/Vfs/game_textures.cpp Engine/Vfs/game_map.cpp)
 target_link_libraries(dingosdk_game_archives PUBLIC dingosdk_native_db dingosdk_frostbite)
 
 if(WIN32)
@@ -112,6 +115,7 @@ if(WIN32)
         Engine/Vfs/mod_merge_scan.cpp
         Engine/Vfs/mod_merge_scan_cache.cpp
         Engine/Vfs/mod_merge_textures.cpp
+        Engine/Vfs/mod_merge_verify.cpp
         Engine/Vfs/mod_merge_grid.cpp
         Engine/Vfs/mod_merge_load_screens.cpp
         Engine/Vfs/mod_music.cpp
@@ -158,6 +162,7 @@ add_library(dingosdk_plugins STATIC
     Extension/Plugins/plugin_api_vehicles.cpp
     Extension/Plugins/plugin_api_physics.cpp
     Extension/Plugins/plugin_api_services.cpp
+    Extension/Plugins/plugin_api_input_lease.cpp
     Extension/Plugins/plugin_api_throwdowns.cpp
     Extension/Plugins/plugin_api_capture.cpp
     Extension/Plugins/plugin_api_object_physics.cpp
@@ -166,6 +171,9 @@ add_library(dingosdk_plugins STATIC
     Extension/Plugins/plugin_content.cpp
     Extension/Plugins/plugin_api_effects.cpp
     Extension/Plugins/plugin_api_viewmodel.cpp
+    Extension/Plugins/plugin_api_files.cpp
+    Extension/Plugins/plugin_api_picture.cpp
+    Extension/Plugins/plugin_zip_file.cpp
     Extension/Plugins/plugin_effects.cpp
     # The throwdown kit's store and the plugins' modes, which the plugin host and the game's
     # native UI share (kit::flag is the game's: Extension/Throwdowns/native_flag_session.cpp).
@@ -177,9 +185,19 @@ add_library(dingosdk_plugins STATIC
     Extension/Skater/pose_offset.cpp
     Extension/Skater/pose_place.cpp
     Extension/Skater/pose_replay.cpp
+    Extension/Plugins/plugin_stream_wave.cpp
     Extension/Plugins/plugin_wave.cpp)
-target_link_libraries(dingosdk_plugins PUBLIC dingosdk_json dingosdk_console_core PRIVATE dingosdk_luau dingosdk_launcher_support)
+target_link_libraries(dingosdk_plugins PUBLIC dingosdk_json dingosdk_console_core PRIVATE dingosdk_luau dingosdk_launcher_support dingosdk_miniz)
 if(WIN32)
     target_sources(dingosdk_plugins PRIVATE Extension/Plugins/plugin_discovery.cpp)
     target_link_libraries(dingosdk_plugins PUBLIC dingosdk_mod_list)
+    # reskate.picture's renderer: WIC reads and writes the pictures, DirectWrite reads the fonts.
+    target_sources(dingosdk_plugins PRIVATE Extension/Plugins/plugin_picture.cpp)
+    target_link_libraries(dingosdk_plugins PRIVATE windowscodecs dwrite ole32)
+    # Plugins' own fonts, which DirectWrite alone reads: reskate.picture's texts, and the metrics and
+    # glyphs of the texts plugins draw on the overlay, which reads them too
+    # (Extension/UI/Overlay/plugin_fonts.cpp), so it is a library of its own.
+    add_library(dingosdk_plugin_font STATIC Extension/Plugins/plugin_font.cpp)
+    target_link_libraries(dingosdk_plugin_font PRIVATE dwrite)
+    target_link_libraries(dingosdk_plugins PRIVATE dingosdk_plugin_font)
 endif()

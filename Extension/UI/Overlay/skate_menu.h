@@ -136,6 +136,9 @@ struct SkateMenu {
     ImFont* body_large = nullptr;
     ImFont* bold_large = nullptr;
     ImFont* heading_large = nullptr;
+    // The heading face larger still, for the big text plugins draw (plugin_overlay.cpp): a menu's title
+    // on a tall window is drawn several times the size of the faces above.
+    ImFont* display = nullptr;
     ImFont* title_large = nullptr;
     ImFont* logo = nullptr;     // the Animator Studio's loading screen: big lowercase, as the reskate. wordmark
     // The Animator Studio's MARKET and ABOUT: their faces made at the screen's own scale (studio_scale, the studio's page

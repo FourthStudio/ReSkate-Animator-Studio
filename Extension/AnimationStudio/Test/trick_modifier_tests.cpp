@@ -106,22 +106,27 @@ int main() {
         const State physical{7, {0x1200, 12000, 91}};
         const auto native_filter = [](State& output) { output.Gamepad.wButtons |= 0x0200; };
         auto output = physical;
-        overlay::detail::finish_gamepad_read(output, true, false, 0x0200, native_filter);
+        overlay::detail::finish_gamepad_read(output, true, false, 0x0200, 0, native_filter);
         check(output.Gamepad.wButtons == 0x1000 && output.Gamepad.sThumbRX == 12000 && output.Gamepad.bLeftTrigger == 91,
               "The final sample removes R1 even if a preceding provider/filter supplies it again, retaining other input");
         check(output.dwPacketNumber != physical.dwPacketNumber, "Capture ownership is visible even on a cached packet");
         output = physical;
-        overlay::detail::finish_gamepad_read(output, false, true, 0x0200, native_filter);
+        overlay::detail::finish_gamepad_read(output, false, true, 0x0200, 0, native_filter);
         check(output.Gamepad.wButtons == physical.Gamepad.wButtons && output.dwPacketNumber == physical.dwPacketNumber,
               "Studio raw reads bypass both the game filter and capture");
         output = physical;
-        overlay::detail::finish_gamepad_read(output, true, false, 0, native_filter);
+        overlay::detail::finish_gamepad_read(output, true, false, 0, 0, native_filter);
         check(output.Gamepad.wButtons == physical.Gamepad.wButtons && output.dwPacketNumber == physical.dwPacketNumber,
               "OFF, menus and released leases restore the native button and original packet");
         output = physical;
-        overlay::detail::finish_gamepad_read(output, true, true, 0x0200, native_filter);
+        overlay::detail::finish_gamepad_read(output, true, true, 0x0200, 0, native_filter);
         check(!output.Gamepad.wButtons && !output.Gamepad.sThumbRX && !output.Gamepad.bLeftTrigger,
               "Full menu capture stays neutral and never runs the game filter");
+        output = physical;
+        output.Gamepad.wButtons |= 0x0010;
+        overlay::detail::finish_gamepad_read(output, true, true, 0x0200, 0x0010, native_filter);
+        check(output.Gamepad.wButtons == 0x0010 && !output.Gamepad.sThumbRX && !output.Gamepad.bLeftTrigger,
+              "A capture that lets the menu button pass keeps only that button");
 
         // Cover USB, full/simple Bluetooth and Windows-padded DS4 reports for every configurable button.
         struct Report { PlayStationPad kind; bool bt; std::uint8_t id; std::size_t size; };

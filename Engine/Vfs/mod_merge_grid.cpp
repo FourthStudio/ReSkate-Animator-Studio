@@ -150,7 +150,7 @@ private:
 // Nothing when the file is missing, cannot be read or was kept for other grids.
 std::optional<KeptGrid> read_kept_grid(const fs::path& file, std::string_view key) noexcept {
     try {
-        std::ifstream input(file, std::ios::binary);
+        std::ifstream input(long_path(file), std::ios::binary);
         if (!input) return std::nullopt;
         const std::string bytes{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
         Reader reader(bytes);
@@ -320,7 +320,7 @@ GridPlan plan_material_grid(const std::vector<const Mod*>& mods,
         for (std::size_t at = mods.size(); at-- > 0;)
             for (const auto& copy : reads[at].copies) {
                 if (copy.map.empty() && copy.sha1 == baseSha) continue;
-                inputs += path_utf8(mods[at]->directory.filename()) + '|' + copy.map + '|' + copy.asset + '|' +
+                inputs += mods[at]->name + '|' + copy.map + '|' + copy.asset + '|' +
                           hex_bytes(copy.sha1.bytes) + '|' + hex_bytes(sha1_of(copy.encoded).bytes) + '\n';
             }
         key = hex_bytes(sha1_of(std::as_bytes(std::span(inputs))).bytes);
@@ -350,7 +350,7 @@ GridPlan plan_material_grid(const std::vector<const Mod*>& mods,
     for (std::size_t at = mods.size(); at-- > 0;) {
         const auto* mod = mods[at];
         auto& read = reads[at];
-        const auto modName = path_utf8(mod->directory.filename());
+        const auto& modName = mod->name;
         const auto& tocs = modFiles.at(mod).tocs;
         auto copy = read.copies.begin();
         for (std::size_t tocAt = 0; tocAt < tocs.size(); ++tocAt) {
@@ -388,7 +388,7 @@ GridPlan plan_material_grid(const std::vector<const Mod*>& mods,
     grid::Combiner combiner(*base);
     std::size_t combined{};
     for (auto& contribution : contributions) {
-        const auto modName = path_utf8(contribution.mod->directory.filename());
+        const auto& modName = contribution.mod->name;
         const auto before = combiner.slots();
         grid::SlotMap slots;
         try {
