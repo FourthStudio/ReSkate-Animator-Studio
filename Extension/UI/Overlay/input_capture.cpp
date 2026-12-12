@@ -146,7 +146,13 @@ bool trusted_capture_flags() noexcept {
     return (s.input_attached.load() && !s.stop.load() && !s.failed.load() && interactive_visible(s)) ||
         s.prompt_input_active.load() || countdown_capture.load();
 }
-bool menu_controls_pass() { return !trusted_polled_capture() && !suppress_challenge_menu(); }
+// The Animator Studio's loading screen, over the walk to its room and back, keeps the game's keyboard
+// as one of ReSkate's menus does, Escape too. An Escape behind it opened the game's menu, and the player
+// came out of the loading screen into that menu, not onto the street.
+bool studio_loading_holds_input() noexcept { return !overlay_input_access && animation_studio_loading_pending(); }
+bool menu_controls_pass() {
+    return !trusted_polled_capture() && !suppress_challenge_menu() && !studio_loading_holds_input();
+}
 bool gameplay_capture() noexcept {
     const auto now = GetTickCount64();
     return state().freecam_controller_active.load(std::memory_order_relaxed) ||
@@ -164,11 +170,11 @@ bool block_polled_input() {
     SetLastError(error);
     return capture;
 }
-bool block_polled_key(unsigned key) {
-    return block_polled_input() && (key != VK_ESCAPE || !menu_controls_pass());
-}
 // Also while the Animator Studio's loading screen shows, so the player cannot change what goes on behind it.
-bool block_input_reads() { return block_polled_input() || (!overlay_input_access && animation_studio_loading_pending()); }
+bool block_input_reads() { return block_polled_input() || studio_loading_holds_input(); }
+bool block_polled_key(unsigned key) {
+    return block_input_reads() && (key != VK_ESCAPE || !menu_controls_pass());
+}
 
 void note_input_record(const RAWINPUT& record) noexcept;
 HeldInput& held_input() { static auto* value = new HeldInput; return *value; }
@@ -649,7 +655,7 @@ SHORT WINAPI captured_key(int key) {
 }
 BOOL WINAPI captured_keyboard(PBYTE keys) {
     const auto result = original<BOOL(WINAPI*)(PBYTE)>(input_hooks().keyboard)(keys);
-    if (result && keys && block_polled_input()) {
+    if (result && keys && block_input_reads()) {
         const auto escape = keys[VK_ESCAPE];
         std::memset(keys, 0, 256);
         if (menu_controls_pass()) keys[VK_ESCAPE] = escape;
@@ -680,7 +686,8 @@ UINT WINAPI captured_raw_data(HRAWINPUT input, UINT command, LPVOID data, PUINT 
         // Handed over as an empty keyboard packet, as it was, it still told Skate the keyboard was in use.)
         // (Asked once a packet: hidden_press keeps count of which presses the game has had.)
         const bool hidden_key = keyboard && hidden_press(raw->data.keyboard);
-        if (!block_polled_input() && ((hidden_key && !challenge_menu_key(raw->data.keyboard.VKey)) ||
+        const bool capture = block_input_reads();
+        if (!capture && ((hidden_key && !challenge_menu_key(raw->data.keyboard.VKey)) ||
                                       (mouse && held_mouse_packet(raw->data.mouse)))) {
             std::memset(data, 0, result);
             return UINT(-1);
@@ -688,7 +695,7 @@ UINT WINAPI captured_raw_data(HRAWINPUT input, UINT command, LPVOID data, PUINT 
         if(keyboard && (challenge_menu_key(raw->data.keyboard.VKey) || hidden_key)) {
             raw->data.keyboard={};raw->data.keyboard.VKey=255;
             raw->data.keyboard.Flags=RI_KEY_BREAK;raw->data.keyboard.Message=WM_KEYUP;
-        } else if (!block_polled_input() || (keyboard && raw->data.keyboard.VKey == VK_ESCAPE && menu_controls_pass())) {
+        } else if (!capture || (keyboard && raw->data.keyboard.VKey == VK_ESCAPE && menu_controls_pass())) {
             if ((mouse || keyboard) && !overlay_input_access) held_input().seen(*raw);
         } else if ((mouse || keyboard) && held_input().release_only(*raw)) {
             // A key or button the game holds still comes up; presses stay blocked.

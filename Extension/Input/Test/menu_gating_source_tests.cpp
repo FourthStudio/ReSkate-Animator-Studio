@@ -14,6 +14,7 @@ ULONGLONG WINAPI fixture_tick_count() noexcept { return fixture_now; }
 bool overlay_owns{};
 bool fixture_script{};
 bool fixture_countdown{};
+bool fixture_studio_loading{};
 WORD fixture_pad_key = VK_PAD_START;
 USHORT fixture_raw_key = VK_ESCAPE;
 }
@@ -42,8 +43,8 @@ State& state() { static auto* value = new State; return *value; }
 bool owns_menu_cursor(const State&) { return overlay_owns; }
 bool interactive_visible(const State&) { return false; }
 bool install(Hook&, void*, void*) { return false; }
-// No Animator Studio loading screen in these tests: block_input_reads is block_polled_input alone.
-bool animation_studio_loading_pending() { return false; }
+// The Animator Studio's loading screen, on only in studio_loading_screen.
+bool animation_studio_loading_pending() { return fixture_studio_loading; }
 }
 namespace dingosdk::throwdowns::kit {
 Match match() noexcept { Match value; value.input_lock = fixture_countdown; return value; }
@@ -297,6 +298,27 @@ void raw_lane() {
     overlay::pause_game_input(false);
     overlay::hide_game_keys({});
 }
+// The Animator Studio's loading screen keeps the game's keyboard on each way it reads it, Escape too.
+void studio_loading_screen(void* device) {
+    observe(menu::State::closed);
+    fixture_studio_loading = true;
+    std::array<std::uint8_t, 256> keys{};
+    capture::captured_device_state<0>(device, 256, keys.data());
+    assert(keys[DIK_R] == 0 && keys[DIK_ESCAPE] == 0);
+    assert(capture::captured_async_key(VK_ESCAPE) == 0 && capture::captured_key(VK_ESCAPE) == 0);
+    assert(capture::captured_keyboard(keys.data()) && keys[VK_ESCAPE] == 0 && keys['R'] == 0);
+    RAWINPUT packet{};
+    UINT size = sizeof(packet);
+    fixture_raw_key = VK_ESCAPE;
+    assert(capture::captured_raw_data(nullptr, RID_INPUT, &packet, &size, sizeof(RAWINPUTHEADER)) == sizeof(packet));
+    assert(packet.data.keyboard.VKey == 255);
+    fixture_studio_loading = false;
+    capture::captured_device_state<0>(device, 256, keys.data());
+    assert(keys[DIK_R] == 0x80 && keys[DIK_ESCAPE] == 0x80);
+    assert(capture::captured_async_key(VK_ESCAPE) != 0);
+    assert(capture::captured_raw_data(nullptr, RID_INPUT, &packet, &size, sizeof(RAWINPUTHEADER)) == sizeof(packet));
+    assert(packet.data.keyboard.VKey == VK_ESCAPE);
+}
 void hid_options() {
     fixture_now += 1;
     observe(menu::State::closed);
@@ -346,6 +368,7 @@ int main() {
     xinput_lanes();
     countdown_without_tick();
     raw_lane();
+    studio_loading_screen(device);
     capture::input_hooks().formats.erase(device);
     hid_options();
 }

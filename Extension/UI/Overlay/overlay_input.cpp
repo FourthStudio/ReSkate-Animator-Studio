@@ -356,6 +356,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                                      wp != VK_ESCAPE) ||
                                      s.prompt_input_active.load(std::memory_order_relaxed);
         if (countdown || freecam_capture) release_game_buttons(window, previous);
+        // The game does not get a key press behind the Animator Studio's loading screen (studio_loading_holds_input).
+        // Releases pass, so a held key still comes up. Alt and its keys (WM_SYSKEYDOWN) pass, so Alt+F4 still works.
+        if (message == WM_KEYDOWN && studio_loading_holds_input()) return 0;
         const bool capture = owns_pointer() || (countdown && wp != VK_ESCAPE && !console_toggle_key(message, wp, lp));
         if ((capture || freecam_capture) && is_input(message)) {
             // Foreground raw-input packets still need DefWindowProc cleanup.
