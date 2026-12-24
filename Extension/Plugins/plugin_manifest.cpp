@@ -13,7 +13,7 @@ namespace dingosdk::plugins {
 namespace {
 // What each permission opens, where it is not plain from its name: "skater.control" the skater's
 // push (with push_wait / push_reset), hold, flip speed (reskate.skater.flip_speed), its sounds (surface_sound,
-// air_sounds, foot_sounds) and the competition's stock physics (reskate.physics);
+// air_sounds, foot_sounds, bushing_sounds) and the competition's stock physics (reskate.physics);
 // "camera" the free and pad-flown cameras and the Bone Cam (reskate.skater.bone_cam);
 // "session.read" spectating, the session's world (reskate.session.world) and what other players wear
 // (reskate.session.outfit); "session.skaters" also hiding other players, or some of their items
@@ -48,7 +48,11 @@ namespace {
 // level running or a level loading, a multiplayer session or lobby, a throwdown, competition stock
 // physics, another writer of the skater's motion and a menu state not yet known. The skater must be on
 // foot and not ragdolled: on the board or in a bail the answer is not_on_foot. It never parks or
-// releases a body. A manifest's "resident" list and "variants" are the merge's
+// releases a body. "world.physics.copy" needs "world.physics" and "world.raycast" and lets copy_collision copy
+// the world's own shapes its rays hit onto a body of ReSkate's, placed anywhere and moved (move_copy), at most eight
+// copies, never freed (a released copy's body is reused): solid to what the copied shapes were solid to, or, guarded,
+// met by no ray and solid (to the local skater's bodies too) only where a doorway (reskate.world.doorways) keeps them, to
+// moving bodies near the skater. A manifest's "resident" list and "variants" are the merge's
 // (Engine/Vfs/mod_list.h ResidentAssets, Variants), not the plugin host's.
 // "input.lease" reserves one observed XInput source for bounded passive reads
 // and renewal. It neither captures/changes reports nor controls a native actor.
@@ -69,6 +73,10 @@ namespace {
 // "world.shader" runs the plugin's own pixel shader in the game's lit picture of the world, before its UI, with the
 // world's depth, the camera and the plugin's data (reskate.world.shader, Extension/UI/Overlay/world_shader.h); the
 // same watch on the GPU, and its only output is the picture.
+// "world.view" has the game draw another view of the world each frame, from a camera of the plugin's choosing, for
+// the plugins' world shaders to read (reskate.world.view, Extension/Rendering/world_views.h): a picture only, never
+// read back by the plugin, and as much work for the GPU again as its size is of the game's own picture (two views at
+// most, together at most the screen's size).
 // "world.sets" places the game's own set pieces (reskate.entities.piece; Extension/World/world_entities.h
 // set_piece): a character light rig or a menu backdrop, for the plugin's own player only, at most 8.
 // Only prefabs under lighting/prefabs/ and the presentation backgrounds: never a gameplay, store or
@@ -77,15 +85,15 @@ namespace {
 // Extension/Multiplayer/Session/skater_copy.h): this game's alone, never in a session, nothing sent.
 // "replay" grants nothing yet: no API checks it. It stays known so a manifest that lists it still
 // loads (an unknown permission refuses the whole manifest).
-constexpr std::array<std::string_view, 76> permissions{
+constexpr std::array<std::string_view, 78> permissions{
     "console", "storage", "overlay", "menu", "ui.screen", "input", "input.lease", "input.capture", "input.write", "hud", "events.tricks", "events.skater",
     "skater.read", "skater.teleport", "skater.control", "skater.animation", "trainer", "camera",
-    "world.raycast", "world.vehicles", "world.physics", "world.physics.observe", "world.physics.collide", "world.physics.reuse", "world.physics.follow", "world.objects", "world.entities", "world.environment", "world.ai", "travel", "session.read",
+    "world.raycast", "world.vehicles", "world.physics", "world.physics.observe", "world.physics.collide", "world.physics.reuse", "world.physics.follow", "world.physics.copy", "world.objects", "world.entities", "world.environment", "world.ai", "travel", "session.read",
     "session.skaters", "session.nametags", "net.session", "net.http", "voice.control", "chat.read",
     "chat.send", "chat.local", "chat.commands", "server", "server.parks", "throwdowns", "replay", "music", "progression.read", "settings.read", "audio.ui", "audio", "outfit", "board", "mods.read",
     "events.physics", "game.speed", "files", "variants", "settings.write", "room", "capture", "effects", "events.physics.geometry", "viewmodel", "strings", "outfit.stand_ins",
     "objects.physics", "marker.read", "ui.models", "hud.score", "effects.game", "screen.shader", "world.shader", "world.sets", "skater.copy",
-    "files.folders", "music.listen", "game.listen"};
+    "files.folders", "music.listen", "game.listen", "world.view"};
 // "files.folders" reads and writes files in folders beside the game that the manifest's "folders" names
 // (reskate.files with "<folder>:<path>"): for files a player keeps, shares or brings from another tool,
 // where a data folder under Mods would hide them. Never one of the game's or ReSkate's own folders.
@@ -217,6 +225,8 @@ Manifest parse_manifest(std::string_view text) {
         throw std::runtime_error("effects.game also needs the effects permission");
     if (result.permissions.contains("world.physics.collide") && !result.permissions.contains("world.physics"))
         throw std::runtime_error("world.physics.collide also needs the world.physics permission");
+    if (result.permissions.contains("world.physics.copy") && (!result.permissions.contains("world.physics") || !result.permissions.contains("world.raycast")))
+        throw std::runtime_error("world.physics.copy also needs the world.physics and world.raycast permissions");
     if (json.contains("effects")) {
         const auto& list = json.at("effects");
         if (!result.permissions.contains("effects") || !list.is_array() || list.size() > 128)

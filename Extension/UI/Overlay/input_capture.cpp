@@ -182,9 +182,12 @@ HeldInput& held_input() { static auto* value = new HeldInput; return *value; }
 
 struct InputCaptureHooks {
     Hook hid_attributes, read_file, overlapped, overlapped_ex, completion, completion_ex, close_handle;
-    struct HidRead { HANDLE file; void* buffer; DWORD capacity; PlayStationPad kind; };
+    struct HidRead { HANDLE file; void* buffer; DWORD capacity; PlayStationPad kind; unsigned slot{}; };
     std::mutex hid_mutex;
     std::map<HANDLE, PlayStationPad> hid_devices;
+    // Each PlayStation pad's slot for the gamepad filter (overlay.h gamepad_hid_slot on), so two are followed apart.
+    std::map<HANDLE, unsigned> hid_slots;
+    unsigned hid_slots_given{};
     std::map<OVERLAPPED*, HidRead> hid_reads;
     Hook register_raw;
     Hook async_key, key, keyboard, raw_data, raw_buffer, capture, release_capture, cursor, show_cursor, physical_cursor, cursor_position;
@@ -222,6 +225,21 @@ native_input_source::PublishedAtomic<dingosdk::overlay::GamepadFilter>& gamepad_
     static native_input_source::PublishedAtomic<dingosdk::overlay::GamepadFilter> value{};
     return value;
 }
+// Whether the gamepad filter keeps the menu button held on a pad from the game, as pad_hide keeps the last button of a
+// chord: then a capture does not pass it either (menu_controls_pass). A plugin's menu opened by a chord ending in it
+// takes the input as it opens, and the button, still held, reached the game from there. Shown the pad on each read a
+// capture empties, so the filter follows what is held through it too.
+bool filter_keeps_menu(unsigned user, std::uint16_t buttons, std::uint8_t left_trigger, std::uint8_t right_trigger) noexcept {
+    const auto filter = gamepad_filter().load(std::memory_order_acquire);
+    if (!filter) return false;
+    dingosdk::overlay::GamepadValues pad{buttons, left_trigger, right_trigger, 0, 0, 0, 0};
+    filter(user, pad);
+    return (buttons & input::menu_button) && !(pad.buttons & input::menu_button);
+}
+std::uint16_t menu_button_passed_on_capture(DWORD user, const XINPUT_GAMEPAD& pad) noexcept {
+    const bool kept = filter_keeps_menu(static_cast<unsigned>(user), pad.wButtons, pad.bLeftTrigger, pad.bRightTrigger);
+    return menu_controls_pass() && !kept ? static_cast<std::uint16_t>(input::menu_button) : std::uint16_t{};
+}
 void neutral_hid(const InputCaptureHooks::HidRead& read, DWORD size) {
     const bool capture=block_polled_input();
     const bool menu=suppress_challenge_menu();
@@ -256,8 +274,9 @@ void neutral_hid(const InputCaptureHooks::HidRead& read, DWORD size) {
         data[7] = data[8] = 0;
     }
     // Options, the report's Start, stays as the pad has it (the bit the branch above clears for the
-    // challenge panel).
-    if (capture && menu_controls_pass() && (physical->buttons & input::menu_button)) data[sense_full ? 8 : 5] |= 0x20;
+    // challenge panel), unless the gamepad filter keeps it.
+    const bool kept = capture && filter_keeps_menu(read.slot, physical->buttons, physical->left_trigger, physical->right_trigger);
+    if (capture && menu_controls_pass() && !kept && (physical->buttons & input::menu_button)) data[sense_full ? 8 : 5] |= 0x20;
     refresh_playstation_bluetooth_crc(bytes, size);
     static std::atomic<bool> reported{};
     if (capture && !reported.exchange(true)) logging::printf(logging::Level::info, logging::Channel::input,
@@ -297,8 +316,7 @@ void hide_hid_buttons(const InputCaptureHooks::HidRead& read, DWORD size) {
 // The gamepad filter (DingoSDKOverlaySetGamepadFilter) on the game's own native PlayStation
 // reads, as filter_pad applies it to XInput: a DualShock 4 or DualSense read without Steam Input
 // never goes through XInput. The report is parsed into XInput's layout, filtered, and what the
-// filter changed (triggers, left stick X) is written back in the report's own layout.
-inline constexpr unsigned hid_filter_slot = 3; // the filter's pad slot for native PlayStation pads
+// filter changed (triggers, sticks, and the buttons it let go of) is written back in the report's own layout.
 // Input replacements have lower priority than every menu/camera capture. A menu observation
 // discards the lease, so returning to play always needs a fresh publication from the plugin.
 bool output_allowed() noexcept {
@@ -327,10 +345,14 @@ void filter_hid(const InputCaptureHooks::HidRead& read, DWORD size) noexcept {
         parsed->left_x, parsed->left_y, parsed->right_x, parsed->right_y};
     auto pad = before;
     replace_pad(input::PadOutputs::playstation, pad);
-    if (filter) filter(hid_filter_slot, pad);
+    const auto replaced = pad.buttons;
+    if (filter) filter(read.slot, pad);
     const PlayStationGamepad replacement{input::preserve_menu_button(before.buttons, pad.buttons),
         pad.left_trigger, pad.right_trigger, pad.left_x, pad.left_y, pad.right_x, pad.right_y};
     if (replace_playstation_report(read.kind, bluetooth, bytes, size, replacement)) refresh_playstation_bluetooth_crc(bytes, size);
+    // (What the filter let go of that the report has pressed: let go of in it too, Options in a chord as on XInput.)
+    if (const auto released = static_cast<std::uint16_t>(replaced & ~pad.buttons & before.buttons))
+        (void)hide_playstation_buttons(read.kind, bluetooth, bytes, size, released);
 }
 // A finished native PlayStation read of the game's: neutral while a menu holds the input, else
 // through the gamepad filter.
@@ -409,13 +431,47 @@ BOOL WINAPI captured_read_file(HANDLE file, LPVOID buffer, DWORD size, LPDWORD b
         const auto found = h.hid_devices.find(file);
         if (found != h.hid_devices.end() && found->second != PlayStationPad::none) {
             read.kind = found->second;
+            auto slot = h.hid_slots.find(file);
+            if (slot == h.hid_slots.end()) {
+                // (The first of the four no other open handle has; past four, in turn.)
+                unsigned free = dingosdk::overlay::gamepad_hid_slot + (h.hid_slots_given++ & 3u);
+                for (unsigned s = 0; s < 4; ++s) {
+                    const auto candidate = dingosdk::overlay::gamepad_hid_slot + s;
+                    if (std::none_of(h.hid_slots.begin(), h.hid_slots.end(), [&](const auto& e) { return e.second == candidate; })) {
+                        free = candidate;
+                        break;
+                    }
+                }
+                slot = h.hid_slots.emplace(file, free).first;
+            }
+            read.slot = slot->second;
             if (request) h.hid_reads[request] = read;
         }
     }
     const auto result = original<decltype(&ReadFile)>(h.read_file)(file, buffer, size, bytes, request);
     const auto error = GetLastError();
     if (read.kind != PlayStationPad::none) {
-        if (result) handle_hid(read, bytes ? *bytes : request ? static_cast<DWORD>(request->InternalHigh) : 0);
+        if (result && request) {
+            // (Done at once: handled here, and not again when the game asks how its request went. A report filtered twice
+            // was followed as if the filter's own let-go buttons were the pad's.)
+            // (Only if no completion port's waiter took it first: that one handled it.)
+            const auto size_read = bytes ? *bytes : static_cast<DWORD>(request->InternalHigh);
+            bool here{};
+            {
+                std::lock_guard lock(h.hid_mutex);
+                here = h.hid_reads.erase(request) == 1;
+            }
+            if (here) {
+                handle_hid(read, size_read);
+                hide_hid_dpad(read, size_read);
+                hide_hid_buttons(read, size_read);
+            }
+        } else if (result) {
+            const auto size_read = bytes ? *bytes : 0;
+            handle_hid(read, size_read);
+            hide_hid_dpad(read, size_read);
+            hide_hid_buttons(read, size_read);
+        }
         if (!result && error != ERROR_IO_PENDING && request) complete_hid(request, 0, false, true);
     }
     SetLastError(error);
@@ -454,6 +510,7 @@ BOOL WINAPI captured_close_handle(HANDLE file) {
         std::lock_guard lock(h.hid_mutex);
         if (h.hid_devices.erase(file))
             std::erase_if(h.hid_reads, [&](const auto& entry) { return entry.second.file == file; });
+        h.hid_slots.erase(file);
     }
     return original<decltype(&CloseHandle)>(h.close_handle)(file);
 }
@@ -527,7 +584,9 @@ void filter_pad(bool outer, DWORD user, XINPUT_STATE* output) noexcept {
     dingosdk::overlay::GamepadValues pad{g.wButtons, g.bLeftTrigger, g.bRightTrigger, g.sThumbLX, g.sThumbLY, g.sThumbRX, g.sThumbRY};
     replace_pad(static_cast<unsigned>(user), pad);
     if (filter) filter(static_cast<unsigned>(user), pad);
-    g.wButtons = input::preserve_menu_button(g.wButtons, pad.buttons);
+    // The menu button is the pad's own (replace_pad keeps it so): the filter may let go of it, as pad_hide does while a
+    // chord is held with it (pad_hide.h), and never presses it.
+    g.wButtons = static_cast<WORD>(input::preserve_menu_button(g.wButtons, pad.buttons) & (pad.buttons | ~input::menu_button));
     g.bLeftTrigger = pad.left_trigger;
     g.bRightTrigger = pad.right_trigger;
     g.sThumbLX = pad.left_x;
@@ -602,7 +661,7 @@ DWORD WINAPI captured_front(DWORD user, XINPUT_STATE* output) {
         // entry point inside OverlayInputAccess, where captured_xinput leaves them, so they reached the game.
         // The studio's modifier buttons are let go the same way.
         const auto hidden = outer ? static_cast<std::uint16_t>(gameplay_hidden_buttons() | modifier_hidden_buttons()) : std::uint16_t{};
-        const auto passed = menu_controls_pass() ? static_cast<std::uint16_t>(input::menu_button) : std::uint16_t{};
+        const auto passed = capture ? menu_button_passed_on_capture(user, output->Gamepad) : std::uint16_t{};
         finish_gamepad_read(*output, outer, capture, hidden, passed, [user, menu](XINPUT_STATE& pad) {
             game_pad_read(user, &pad);
             if (menu) {
@@ -1145,7 +1204,7 @@ DWORD WINAPI captured_xinput(DWORD user, XINPUT_STATE* output) {
         if (capture) (void)native_input_source::read_pad_output(0, GetTickCount64(), false);
         // The game must notice a neutral state even if the physical packet did not change between opening the menu and its
         // next controller poll: finish_gamepad_read flips the packet number.
-        const auto passed = menu_controls_pass() ? static_cast<std::uint16_t>(input::menu_button) : std::uint16_t{};
+        const auto passed = capture ? menu_button_passed_on_capture(user, output->Gamepad) : std::uint16_t{};
         finish_gamepad_read(*output, game_poll, capture, hidden, passed, [user](XINPUT_STATE& pad) { game_pad_read(user, &pad); });
     }
     return result;
@@ -1184,6 +1243,60 @@ DWORD WINAPI captured_capabilities(DWORD user, DWORD flags, XINPUT_CAPABILITIES*
     }
     return result;
 }
+// A keystroke's button (XInput's bit), or 0.
+WORD keystroke_button(WORD key) noexcept {
+    switch (key) {
+    case VK_PAD_A: return XINPUT_GAMEPAD_A;
+    case VK_PAD_B: return XINPUT_GAMEPAD_B;
+    case VK_PAD_X: return XINPUT_GAMEPAD_X;
+    case VK_PAD_Y: return XINPUT_GAMEPAD_Y;
+    case VK_PAD_RSHOULDER: return XINPUT_GAMEPAD_RIGHT_SHOULDER;
+    case VK_PAD_LSHOULDER: return XINPUT_GAMEPAD_LEFT_SHOULDER;
+    case VK_PAD_DPAD_UP: return XINPUT_GAMEPAD_DPAD_UP;
+    case VK_PAD_DPAD_DOWN: return XINPUT_GAMEPAD_DPAD_DOWN;
+    case VK_PAD_DPAD_LEFT: return XINPUT_GAMEPAD_DPAD_LEFT;
+    case VK_PAD_DPAD_RIGHT: return XINPUT_GAMEPAD_DPAD_RIGHT;
+    case VK_PAD_START: return XINPUT_GAMEPAD_START;
+    case VK_PAD_BACK: return XINPUT_GAMEPAD_BACK;
+    case VK_PAD_LTHUMB_PRESS: return XINPUT_GAMEPAD_LEFT_THUMB;
+    case VK_PAD_RTHUMB_PRESS: return XINPUT_GAMEPAD_RIGHT_THUMB;
+    default: return 0;
+    }
+}
+// Each XInput pad's keystrokes the filter took the press of (XInput's button bits; the triggers above them): their repeats
+// and their letting go are the filter's too, whatever the pad's state says by then.
+std::array<std::atomic<std::uint32_t>, dingosdk::overlay::gamepad_hid_slot> dropped_strokes{};
+constexpr std::uint32_t stroke_left_trigger = 0x10000, stroke_right_trigger = 0x20000;
+// Whether the gamepad filter lets go of a keystroke's button or trigger (a plugin's hidden one, or a chord's kept), asked
+// without its following anything. `now` is what the pad holds as the keystroke comes (read for it: the keystrokes may be
+// read before the pad's state, and a chord pressed at once comes with both its buttons).
+bool filter_drops_keystroke(const XINPUT_KEYSTROKE& stroke, const XINPUT_GAMEPAD& now) noexcept {
+    if (stroke.UserIndex >= dropped_strokes.size()) return false;
+    const auto key = keystroke_button(stroke.VirtualKey);
+    const std::uint32_t bit = key ? key : stroke.VirtualKey == VK_PAD_LTRIGGER ? stroke_left_trigger :
+                                          stroke.VirtualKey == VK_PAD_RTRIGGER ? stroke_right_trigger : 0;
+    if (!bit) return false;
+    auto& dropped = dropped_strokes[stroke.UserIndex];
+    if (!(stroke.Flags & XINPUT_KEYSTROKE_KEYDOWN) || (stroke.Flags & XINPUT_KEYSTROKE_REPEAT)) {
+        const bool was_dropped = (dropped.load(std::memory_order_acquire) & bit) != 0;
+        if (stroke.Flags & XINPUT_KEYSTROKE_KEYUP) dropped.fetch_and(~bit, std::memory_order_acq_rel);
+        return was_dropped;
+    }
+    const auto filter = gamepad_filter().load(std::memory_order_acquire);
+    bool drop = false;
+    if (filter) {
+        dingosdk::overlay::GamepadValues pad{};
+        pad.look_only = true;
+        pad.buttons = static_cast<std::uint16_t>(now.wButtons | key);
+        pad.left_trigger = bit == stroke_left_trigger ? std::uint8_t{255} : now.bLeftTrigger;
+        pad.right_trigger = bit == stroke_right_trigger ? std::uint8_t{255} : now.bRightTrigger;
+        filter(stroke.UserIndex, pad);
+        drop = key ? (pad.buttons & key) == 0 : bit == stroke_left_trigger ? pad.left_trigger == 0 : pad.right_trigger == 0;
+    }
+    if (drop) dropped.fetch_or(bit, std::memory_order_acq_rel);
+    else dropped.fetch_and(~bit, std::memory_order_acq_rel);
+    return drop;
+}
 template<std::size_t I>
 DWORD WINAPI captured_keystroke(DWORD user, DWORD reserved, PXINPUT_KEYSTROKE output) {
     const auto result = original<DWORD(WINAPI*)(DWORD, DWORD, PXINPUT_KEYSTROKE)>(
@@ -1196,27 +1309,12 @@ DWORD WINAPI captured_keystroke(DWORD user, DWORD reserved, PXINPUT_KEYSTROKE ou
     // The buttons a plugin keeps from the game: their presses and releases are not the game's either (a
     // menu of the game's that reads keystrokes, not the pad's state, still opened on them).
     if (result == ERROR_SUCCESS && output && !overlay_input_access) {
-        if (const auto hidden = gameplay_hidden_buttons()) {
-            WORD bit = 0;
-            switch (output->VirtualKey) {
-            case VK_PAD_A: bit = XINPUT_GAMEPAD_A; break;
-            case VK_PAD_B: bit = XINPUT_GAMEPAD_B; break;
-            case VK_PAD_X: bit = XINPUT_GAMEPAD_X; break;
-            case VK_PAD_Y: bit = XINPUT_GAMEPAD_Y; break;
-            case VK_PAD_RSHOULDER: bit = XINPUT_GAMEPAD_RIGHT_SHOULDER; break;
-            case VK_PAD_LSHOULDER: bit = XINPUT_GAMEPAD_LEFT_SHOULDER; break;
-            case VK_PAD_DPAD_UP: bit = XINPUT_GAMEPAD_DPAD_UP; break;
-            case VK_PAD_DPAD_DOWN: bit = XINPUT_GAMEPAD_DPAD_DOWN; break;
-            case VK_PAD_DPAD_LEFT: bit = XINPUT_GAMEPAD_DPAD_LEFT; break;
-            case VK_PAD_DPAD_RIGHT: bit = XINPUT_GAMEPAD_DPAD_RIGHT; break;
-            case VK_PAD_START: bit = XINPUT_GAMEPAD_START; break;
-            case VK_PAD_BACK: bit = XINPUT_GAMEPAD_BACK; break;
-            case VK_PAD_LTHUMB_PRESS: bit = XINPUT_GAMEPAD_LEFT_THUMB; break;
-            case VK_PAD_RTHUMB_PRESS: bit = XINPUT_GAMEPAD_RIGHT_THUMB; break;
-            default: break;
-            }
-            if (bit & hidden) { *output = {}; return ERROR_EMPTY; }
-        }
+        if (const auto hidden = gameplay_hidden_buttons())
+            if (keystroke_button(output->VirtualKey) & hidden) { *output = {}; return ERROR_EMPTY; }
+        XINPUT_STATE now{};
+        if (output->UserIndex < XUSER_MAX_COUNT && input_hooks().xinput_state[I].target)
+            (void)original<DWORD(WINAPI*)(DWORD, XINPUT_STATE*)>(input_hooks().xinput_state[I])(output->UserIndex, &now);
+        if (filter_drops_keystroke(*output, now.Gamepad)) { *output = {}; return ERROR_EMPTY; }
     }
     // The buttons a playlist is held on (the studio's): their presses are not the game's.
     if (result == ERROR_SUCCESS && output && !(output->Flags & XINPUT_KEYSTROKE_KEYUP)) {

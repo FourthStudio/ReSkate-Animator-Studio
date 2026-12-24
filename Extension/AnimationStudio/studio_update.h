@@ -5,8 +5,9 @@
 #include <string_view>
 
 // The Animator Studio looks for a newer release of itself on GitHub (FourthStudio/ReSkate-Animator-Studio, its latest
-// release), says so in a corner notice in game, and in the studio offers to update, with the release's notes. UPDATE
-// NOW is an installer in steps (the studio's card and the ReSkate menu's UPDATES card show them):
+// release, or with Test pre-releases on the newest of any kind), says so in a corner notice in game, and in the studio
+// offers to update, with the release's notes. UPDATE NOW is an installer in steps (the studio's card and the ReSkate
+// menu's UPDATES card show them):
 // - downloading: the release's ReSkate.dll, resumed after a dropped or stalled connection (https::fetch), into "Animator
 //   Studio updates\<version>\" beside ReSkate.dll (in %LOCALAPPDATA%\ReSkate when that folder takes no files);
 // - verifying: its SHA-256 against GitHub's, and that it is an x64 ReSkate runtime;
@@ -21,6 +22,7 @@ struct State {
     Step step{Step::idle};
     std::string running;     // the version running, as players read it ("1.1.1")
     std::string latest;      // the newest release's version
+    bool prerelease{};       // GitHub marks that one a pre-release
     std::string title;       // its name ("Animator Studio 1.1.2 / ReSkate 2.1.3")
     std::string notes;       // what it says about itself (the release notes, Markdown)
     std::string page;        // its page on GitHub
@@ -61,10 +63,21 @@ void show_popup() noexcept;  // SETTINGS > UPDATES > What's new: the card again 
 // studio's own (no updates are looked for then).
 std::string running_version() noexcept;
 std::string reskate_base() noexcept;
+// Main ReSkate's newest release beside the one the studio is built on, from the HUB's patch notes. `newest` is empty until
+// they are read, and in a build that is not the studio's own.
+struct MainReSkate {
+    std::string newest;
+    bool ahead{}; // the studio does not have it yet
+};
+MainReSkate main_reskate() noexcept;
 bool available() noexcept;   // this build looks for its own updates (it is the Animator Studio's own)
 // SETTINGS > STUDIO > Check for updates, saved with the profile (on unless switched off).
 bool checking() noexcept;
 void set_checking(bool on) noexcept;
+// SETTINGS > UPDATES > Test pre-releases, saved with the profile (off unless switched on). Switching it looks again at once;
+// off, a pre-release already running stays until a newer full release is out.
+bool testing_prereleases() noexcept;
+void set_testing_prereleases(bool on) noexcept;
 
 // `text` as the end of a sentence: a full stop added, unless it ends in one already (or in ! or ?). The errors come from
 // Windows and from the updater's own words, some ending in a full stop and some not ("..another process.." before).
@@ -73,7 +86,4 @@ inline std::string as_sentence(std::string text) {
     if (!text.empty() && text.back() != '.' && text.back() != '!' && text.back() != '?') text += '.';
     return text;
 }
-
-// Whether version `a` is newer than `b` ("1.1.2" > "1.1.1"; a leading v and anything after a '+' or '-' left out).
-bool newer(std::string_view a, std::string_view b) noexcept;
 }

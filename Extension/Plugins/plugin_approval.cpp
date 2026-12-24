@@ -63,11 +63,14 @@ constexpr Capability capabilities[] = {
     // Amber: only its own parked bodies, but each comes back at any place it asks, every few ticks,
     // where world.physics alone sets a body's place once, at one of eight creations.
     {"world.physics.reuse", "WORLD", Risk::amber, "Bring its own physical bodies back, anywhere in your world"},
+    // Red: copies of the world's own collision, solid to whatever the copied shapes were solid to,
+    // anywhere the plugin puts them; like its bodies they are parked, never freed.
+    {"world.physics.copy", "WORLD", Risk::red, "Copy pieces of the world's collision and put the copies anywhere"},
     // Red: while the plugin keeps asking, one of its bodies decides where your skater is, wherever it goes.
     {"world.physics.follow", "WORLD", Risk::red, "Let one of its physical bodies carry your skater, anywhere it goes, for as long as it keeps asking"},
     {"objects.physics", "WORLD", Risk::red, "Make your own park's objects fall, roll and get knocked over (offline)"},
     {"travel", "WORLD", Risk::red, "Travel to locations and levels"},
-    {"world.environment", "WORLD", Risk::red, "Change the time of day, world controls and parks"},
+    {"world.environment", "WORLD", Risk::red, "Change the time of day, the sun, world controls and parks"},
     {"world.entities", "WORLD", Risk::amber, "Spawn objects that only you see"},
     {"world.sets", "WORLD", Risk::grey, "Place the game's studio lights and backdrops, for you only"},
     {"skater.copy", "WORLD", Risk::grey, "Show a copy of your skater somewhere else, for you only"},
@@ -90,6 +93,7 @@ constexpr Capability capabilities[] = {
     {"overlay", "SCREEN", Risk::amber, "Draw on your screen, with screen effects, toasts and x-ray view"},
     {"screen.shader", "SCREEN", Risk::red, "Run its own shader on your graphics card, over your whole screen"},
     {"world.shader", "SCREEN", Risk::red, "Run its own shader on your graphics card, drawing into the game's world"},
+    {"world.view", "SCREEN", Risk::amber, "Have the game draw the world again each frame (up to two more views, at most a screen's size together), which costs frame rate"},
     {"ui.screen", "SCREEN", Risk::grey, "Open its own screens and dialogs"},
     {"ui.models", "SCREEN", Risk::grey, "Send numbers to its own mod's menus and HUD"},
     {"menu", "SCREEN", Risk::grey, "Edit the game's menu and add its own menu page"},
@@ -97,7 +101,7 @@ constexpr Capability capabilities[] = {
     {"music.listen", "SOUND", Risk::grey, "Read your music's loudness, spectrum and beat"},
     // Amber, though it only reads: other players' voice chat is in the game's sound.
     {"game.listen", "SOUND", Risk::amber, "Read the loudness, spectrum and beat of all the game's sound, voice chat included"},
-    {"audio", "SOUND", Risk::grey, "Play, stop and adjust sounds"},
+    {"audio", "SOUND", Risk::grey, "Play, stop and adjust sounds, and keep the game's background sounds quiet"},
     {"audio.ui", "SOUND", Risk::grey, "Play interface sounds"},
     {"files", "FILES", Risk::amber, "Read and write files in its own data folder"},
     // Red: files outside the Mods folder, where the player's own things may be.
@@ -322,9 +326,10 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
             }
             if (has("world.physics.observe")) actions.push_back("see what its rays hit, other skaters' shapes included");
             if (has("world.physics.reuse")) actions.push_back("reuse its own parked bodies");
+            if (has("world.physics.copy")) actions.push_back("copy pieces of the world's collision and place the copies");
             if (has("objects.physics")) actions.push_back("make your own park's objects fall, roll, and get knocked over (offline)");
             if (has("travel")) actions.push_back("travel to locations and levels");
-            if (has("world.environment")) actions.push_back("change parks, world controls, and time of day");
+            if (has("world.environment")) actions.push_back("change parks, world controls, the sun, and time of day");
             if (has("world.entities")) actions.push_back("spawn objects visible only to you");
             if (has("world.sets")) actions.push_back("place the game's studio lights and backdrops");
             if (has("skater.copy")) actions.push_back("show a copy of your skater somewhere else");
@@ -349,6 +354,7 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
             if (has("overlay")) actions.push_back("draw on screen, including screen effects");
             if (has("screen.shader")) actions.push_back("run its own shader over your whole screen");
             if (has("world.shader")) actions.push_back("run its own shader drawing into the game's world");
+            if (has("world.view")) actions.push_back("have the game draw the world again each frame");
             if (has("ui.screen")) actions.push_back("open plugin screens and dialogs");
             if (has("ui.models")) actions.push_back("send numbers to its own mod's menus and HUD");
             if (has("menu")) actions.push_back("edit the game's menu and add menu pages");
@@ -359,7 +365,7 @@ std::string approval_prompt(const std::vector<PermissionGroup>& groups) {
             else if (has("music")) actions.push_back("read and control music playback");
             else if (has("music.listen")) actions.push_back(game_too ? "hear your music's and the game's loudness and beat, voice chat included" : "hear your music's loudness and beat");
             if (game_too && !has("music.listen")) actions.push_back("hear the game's loudness and beat, voice chat included");
-            if (has("audio")) actions.push_back("play, stop, and adjust sounds");
+            if (has("audio")) actions.push_back("play, stop, and adjust sounds, and quiet the game's background");
             if (has("audio.ui")) actions.push_back("play interface sounds");
         } else if (group.category == "FILES") {
             actions.push_back("read and write files in its own data folder");
