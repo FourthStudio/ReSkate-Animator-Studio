@@ -1859,11 +1859,9 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
         }
         if (state == 13 || state == 21) {
             DINGO_PROFILE_ZONE("tick/camera view");
-            // The camera ReSkate's nametags start from, and the spectate camera's lesson in how
-            // the game frames the local skater.
-            if (dingosdk::publish_local_camera_view(r.base, client))
-                if (const auto view = dingosdk::latest_game_view())
-                    dingosdk::multiplayer::observe_gameplay_camera(r.base, *view);
+            // Spectate learns the game's framing before the plugins' zoom and shift.
+            if (const auto native = dingosdk::publish_local_camera_view(r.base, client))
+                dingosdk::multiplayer::observe_gameplay_camera(r.base, *native);
         }
         // Same verified client scope in which remote skater actors are created.
         {
@@ -1882,6 +1880,17 @@ void tick(std::uintptr_t client, std::uintptr_t update) {
         {
             DINGO_PROFILE_ZONE("tick/world objects");
             dingosdk::world_entities::tick(r.base, client, multiplayer_ready);
+            // The objects world shaders follow, where they were just put: four float4s each in its shader's data, its
+            // place (w 1 while it is there, 0 while not) and its right, up and forward, scaled.
+            for (auto& f : dingosdk::world_entities::followed()) {
+                std::array<float, 16> rows{};
+                if (f.matrix) {
+                    const auto& m = *f.matrix;
+                    rows = {m[12], m[13], m[14], 1, m[0], m[1], m[2], 0, m[4], m[5], m[6], 0, m[8], m[9], m[10], 0};
+                }
+                dingosdk::world_shader::set_data(
+                    f.owner, std::make_shared<const std::string>(reinterpret_cast<const char*>(rows.data()), sizeof rows), f.at);
+            }
         }
         {
             DINGO_PROFILE_ZONE("tick/trainer");

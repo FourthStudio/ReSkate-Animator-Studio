@@ -22,6 +22,7 @@
 #include "Extension/World/texture_handle_guard.h"
 #include "Extension/World/reference_list_guard.h"
 #include "Extension/World/physics_wake_guard.h"
+#include "Extension/World/load_wait_limit.h"
 #include "Extension/World/streaming_copy_guard.h"
 #include "Extension/World/stack_check_report.h"
 #include "Extension/World/world_entities.h"
@@ -416,6 +417,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI DingoSDKDebugInitialize() {
         (void)dingosdk::texture_handle_guard::install(r.base);
         (void)dingosdk::reference_list_guard::install(r.base);
         (void)dingosdk::physics_wake_guard::install(r.base);
+        if (dingosdk::load_wait_limit::install(r.base)) (void)dingosdk::placement_physics::watch_markers(r.base);
         (void)dingosdk::streaming_copy_guard::install(r.base);
         (void)dingosdk::load_error_guard::install(r.base);
         (void)dingosdk::texture_handle_limit::install(r.base);

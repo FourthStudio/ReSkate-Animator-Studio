@@ -107,12 +107,18 @@ add_library(dingosdk_runtime SHARED
     Extension/World/texture_handle_guard.cpp
     Extension/World/reference_list_guard.cpp
     Extension/World/physics_wake_guard.cpp
+    Extension/World/load_wait_limit.cpp
     Extension/World/streaming_copy_guard.cpp
     Extension/Settings/replay_drafts.cpp
     Extension/UI/ui_pointer_skip.cpp
     Extension/Settings/named_settings.cpp
+    Extension/World/ambience.cpp
+    Extension/World/sun.cpp
     Extension/World/console_commands.cpp
     Extension/World/world_entities.cpp
+    Extension/World/entity_parameters.cpp
+    Extension/World/world_holes.cpp
+    Extension/World/doorways.cpp
     Extension/World/owned_bodies.cpp
     Extension/World/traffic_vehicles.cpp
     Extension/World/character_room.cpp
@@ -224,6 +230,7 @@ add_library(dingosdk_runtime SHARED
     Extension/Trainer/trainer_waypoint.cpp
     Extension/Skater/offboard_flight.cpp
     Extension/Skater/camera_observer.cpp
+    Extension/Skater/camera_carry.cpp
     Extension/Skater/trick_watch.cpp
     Extension/Skater/score_hud.cpp
     Extension/Boot/offline_boot.cpp
