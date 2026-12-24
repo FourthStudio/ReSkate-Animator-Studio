@@ -7,6 +7,7 @@
 #include "Extension/Assets/mod_store.h"
 #include "Extension/News/live_news.h"
 #include "Extension/News/patch_notes.h"
+#include "Extension/AnimationStudio/studio_update.h"
 #include "Extension/Multiplayer/Steam/steam_avatars.h"
 #include "Engine/Core/Platform/launcher_support.h"
 #include "Engine/Game/Input/controller_bindings.h"
@@ -518,6 +519,16 @@ void notes_card(Ui &f, ImVec2 a, ImVec2 z) {
         if (const auto date = news::date_label(latest->date); !date.empty()) title += "  -  " + date;
         label(draw, f.bold, 32 * u, ImVec2(left, y), right, sub_ink, title);
         y += 62 * u;
+    }
+    // These are main ReSkate's releases: whether the Animator Studio the player has is built on this one.
+    if (const auto main = anim_studio::update::main_reskate(); !main.newest.empty()) {
+        const auto studio = "Animator Studio " + anim_studio::update::running_version();
+        const auto standing = main.ahead ? "Not in " + studio + " yet, which has ReSkate " + anim_studio::update::reskate_base() +
+                                               ". It comes in a studio update. Installing it yourself removes the studio."
+                                         : "Included in " + studio;
+        for (const auto &line : wrap(f.bold, 28 * u, standing, right - left, 4))
+            label(draw, f.bold, 28 * u, ImVec2(left, y), right, main.ahead ? skate_theme::blue : skate_theme::good, line), y += 38 * u;
+        y += 18 * u;
     }
     // Each highlight whole, while it fits over the button.
     const float size = 32 * u, line_height = size * 1.4f, bottom = button_top - 24 * u, bullet_x = left + 34 * u;

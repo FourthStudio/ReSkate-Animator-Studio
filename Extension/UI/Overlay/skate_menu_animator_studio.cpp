@@ -3,6 +3,7 @@
 #include "animation_studio_images.h"
 #include "Extension/AnimationStudio/studio_settings_rows.h"
 #include "Extension/AnimationStudio/studio_update.h"
+#include "Extension/AnimationStudio/studio_launcher_guard.h"
 #include "Extension/AnimationStudio/anim_studio.h"
 
 #include <algorithm>
@@ -669,7 +670,7 @@ void updates_card(SkateMenu& menu, const Model& model) {
     const bool going = st.step == up::Step::downloading || st.step == up::Step::verifying || st.step == up::Step::installing;
     ImGui::Dummy(ImVec2(0, px(2)));
     const auto c = studio_card_begin(menu, "updates", "UPDATES",
-                                     going ? "installing " + st.latest : newer ? st.latest + " is out" : installed ? st.latest + " is installed"
+                                     going ? "installing " + st.latest : newer ? "Animator Studio " + st.latest + (st.prerelease ? " pre-release is out" : " is out") : installed ? st.latest + " is installed"
                                                                                                          : "the version you have, and the newest");
     info(menu, "You have", running.empty() ? std::string("not the studio's own build")
                                            : "Animator Studio " + running + (base.empty() ? std::string{} : "  /  ReSkate " + base));
@@ -682,9 +683,12 @@ void updates_card(SkateMenu& menu, const Model& model) {
          st.step == up::Step::checking ? std::string("checking...")
          : st.step == up::Step::failed ? "could not check (" + st.error + ")"
          : st.latest.empty()           ? std::string("not checked yet")
-         : newer || going              ? st.latest + "  -  new"
-                                       : st.latest + "  -  up to date");
+                                       : st.latest + (st.prerelease ? " pre-release" : "") + (newer || going ? "  -  new" : "  -  up to date"));
     const auto mb = [](std::uint64_t bytes) { return std::format("{:.1f}", static_cast<double>(bytes) / (1024.0 * 1024.0)); };
+    if (const auto main = up::main_reskate(); !main.newest.empty()) {
+        info(menu, "Main ReSkate", main.ahead ? main.newest + " is out  -  the studio has " + base : main.newest + "  -  included in the studio");
+        if (main.ahead) note("Its changes come to you in a studio update. Installing it yourself removes the studio.");
+    }
     install_steps(menu, st);
     if (st.step == up::Step::downloading) {
         note((st.retry_in  ? std::format("The connection dropped at {} MB. Trying again in {} s: it goes on from there.", mb(st.received), st.retry_in)
@@ -717,7 +721,7 @@ void updates_card(SkateMenu& menu, const Model& model) {
                  .c_str());
     // What can be done now: the one to press as the studio's own big blue button, the rest under it.
     if (st.step == up::Step::newer) {
-        const auto label = "UPDATE TO " + st.latest + " NOW";
+        const auto label = "UPDATE ANIMATOR STUDIO TO " + st.latest;
         if (studio_button(menu, "##updatenow", label.c_str(), "DOWNLOAD + INSTALL", true, 10)) up::download();
         ImGui::Dummy(ImVec2(0, px(6)));
         if (studio_tiles(menu, "##whatsnew", {{"WHAT'S NEW", "Opens the studio with what the new version changes.", animator_studio_openable(model)}}, px(52)) == 0) {
@@ -746,6 +750,9 @@ void updates_card(SkateMenu& menu, const Model& model) {
                                                st.step != up::Step::checking}}, px(52)) == 0)
             up::check_now();
     }
+    bool prereleases = up::testing_prereleases();
+    if (studio_toggle(menu, "Test pre-releases", "Offers what is coming before it is released. Less tested. Off again, you keep the version you have until a newer full release is out.", prereleases))
+        up::set_testing_prereleases(prereleases);
     bool every = up::checking();
     if (studio_toggle(menu, "Check at every start", "At each start the studio asks GitHub whether a newer version is out. Nothing is changed until you choose UPDATE NOW.", every))
         up::set_checking(every);
@@ -811,6 +818,16 @@ void animator_studio_page(SkateMenu& menu, const Model& model, const CallbacksV3
     const bool update_first = update_step == up::Step::newer || update_step == up::Step::installed || update_step == up::Step::downloading ||
                               update_step == up::Step::verifying || update_step == up::Step::installing || update_step == up::Step::restarting ||
                               update_step == up::Step::install_failed || update_step == up::Step::download_failed;
+    namespace guard = anim_studio::launcher_guard;
+    if (guard::warning()) {
+        const auto c = studio_card_begin(menu, "launcher", guard::title, "", red);
+        note(guard::reason);
+        if (const auto why = guard::error(); !why.empty())
+            warn(("It did not work: " + up::as_sentence(why) + " In the launcher, open Settings and turn \"Install ReSkate updates\" off.").c_str());
+        if (studio_tiles(menu, "##launcherkeep", {{"KEEP THE STUDIO", "Turns \"Install ReSkate updates\" off in ReSkate's launcher.", true, true}}, px(52)) == 0)
+            guard::keep_studio();
+        studio_card_end(c);
+    }
     if (update_first) updates_card(menu, model);
 
     // Nothing of yours plays: said, and put right in one press.

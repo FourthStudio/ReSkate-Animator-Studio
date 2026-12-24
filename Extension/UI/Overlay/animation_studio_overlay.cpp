@@ -11,6 +11,7 @@
 #include "Extension/AnimationStudio/marketplace.h"
 #include "Extension/Skater/real_bails.h"
 #include "Extension/AnimationStudio/studio_update.h"
+#include "Extension/AnimationStudio/studio_launcher_guard.h"
 #include "studio_cover_maker.h"
 #include "studio_market_art.h"
 #include "studio_torn.h"
@@ -2652,6 +2653,7 @@ bool other_cards_open(const studio::View& v) {
     return u.browser.open || u.save_card || !v.test_returned.empty() || u.conflicts_open || u.pack_adding || !u.stance_pack.empty() || u.sign_in ||
            !u.share_pack.empty() || !u.like_pack.empty() || !u.cover_pack.empty() || !u.delete_card.empty() || u.account || !u.reshare_pack.empty() ||
            !u.playlist_for.empty() || !u.binding.empty() || v.loop_offer.has_value() || !v.guide_seen || studio::update::popup_wanted() || u.dev_key ||
+           studio::launcher_guard::card_wanted() ||
            !u.offer_pack.empty() || u.report_form;
 }
 bool any_card_open(const studio::View& v) { return other_cards_open(v) || tour_wanted(v); }
@@ -9717,10 +9719,10 @@ std::vector<Setting> updates_settings() {
                                 st.step == up::Step::checking ? std::string("CHECKING...")
                                 : st.step == up::Step::failed ? std::string("COULD NOT CHECK")
                                 : st.latest.empty()           ? std::string("NOT CHECKED YET")
-                                : newer                       ? st.latest + "  -  NEW"
-                                                              : st.latest,
-                                "The newest release of the Animator Studio on GitHub (FourthStudio/ReSkate-Animator-Studio), not counting test "
-                                "builds." + std::string(st.step == up::Step::failed ? " It could not be asked: " + up::as_sentence(st.error) : "")));
+                                                              : st.latest + (st.prerelease ? " PRE-RELEASE" : "") + (newer ? "  -  NEW" : ""),
+                                "The newest release of the Animator Studio on GitHub (FourthStudio/ReSkate-Animator-Studio)" +
+                                std::string(up::testing_prereleases() ? ", pre-releases included." : ", not counting pre-releases.") +
+                                std::string(st.step == up::Step::failed ? " It could not be asked: " + up::as_sentence(st.error) : "")));
     {
         // The one row that acts: it checks GitHub, or updates, or restarts, and its value says which it will do.
         Setting s = button_row("Update",
@@ -9736,7 +9738,7 @@ std::vector<Setting> updates_settings() {
                                    else up::check_now();
                                });
         s.value = st.step == up::Step::checking                                                      ? std::string("CHECKING...")
-                  : newer                                                                            ? "UPDATE TO " + st.latest + " NOW"
+                  : newer                                                                            ? "UPDATE ANIMATOR STUDIO TO " + st.latest
                   : st.step == up::Step::downloading && st.total                                     ? std::format("DOWNLOADING  {:.0f}%", 100.0 * static_cast<double>(st.received) / static_cast<double>(st.total))
                   : st.step == up::Step::downloading                                                 ? std::string("DOWNLOADING...")
                   : st.step == up::Step::verifying                                                   ? std::string("VERIFYING...")
@@ -9748,12 +9750,23 @@ std::vector<Setting> updates_settings() {
                                                                                                      : std::string("CHECK FOR UPDATES");
         rows.push_back(std::move(s));
     }
+    if (const auto main = up::main_reskate(); !main.newest.empty())
+        rows.push_back(info_setting("Main ReSkate", main.ahead ? main.newest + " IS OUT  -  THE STUDIO HAS " + base : main.newest + "  -  INCLUDED IN THE STUDIO",
+                                    main.ahead ? "Main ReSkate has a newer release. Its changes come to you in a studio update. Installing it yourself "
+                                                 "removes the studio."
+                                               : "Main ReSkate's newest release is the one the studio is built on."));
+    if (studio::launcher_guard::warning())
+        rows.push_back(button_row("Keep the studio", studio::launcher_guard::reason, [] { studio::launcher_guard::keep_studio(); }));
     if (newer || installed) {
         Setting s = button_row("What's new", "What the new version changes, as its release says, with UPDATE NOW or RESTART NOW under it.",
                                [] { up::show_popup(); });
         s.value = "SEE " + st.latest;
         rows.push_back(std::move(s));
     }
+    rows.push_back(on_off("Test pre-releases", up::testing_prereleases(),
+                          "Offers what is coming before it is released, to try it early. Pre-releases are less tested. Off again, you keep "
+                          "the version you have until a newer full release is out.",
+                          [](bool on) { up::set_testing_prereleases(on); }));
     rows.push_back(on_off("Check at every start", up::checking(),
                           "At each start the studio asks GitHub whether a newer Animator Studio is out, and a note says so in game. "
                           "Nothing is downloaded or changed until you choose UPDATE NOW.",
@@ -12252,7 +12265,7 @@ void update_card(ImDrawList* d, const Fonts& f, ImVec2 display) {
     };
     // The card from the top down: its title and headline, the notes box (as tall as the notes, at least a few lines, at
     // most what the screen leaves), the installer's panel, the buttons.
-    const std::string headline = "Animator Studio " + st.latest + " is out. You have " + st.running + ".";
+    const std::string headline = "Animator Studio " + st.latest + (st.prerelease ? " pre-release" : "") + " is out. You have " + st.running + ".";
     const float head_h = 92 * k + tall(f.bold, 21 * k, w, headline) + 2 * k + (st.title.empty() ? 0.0f : 26 * k);
     const float bh = 50 * k, bw = 260 * k, foot_h = 18 * k + bh + 26 * k;
     const float panel_gap = panel_h > 0 ? 12 * k : 0.0f;
@@ -12261,7 +12274,7 @@ void update_card(ImDrawList* d, const Fonts& f, ImVec2 display) {
     const float box_h = std::clamp(notes_h, 160 * k, std::max(160 * k, most_card - head_h - panel_h - panel_gap - foot_h));
     const auto [a, b] = card_box(d, f, display, 1040 * k, head_h + box_h + panel_h + panel_gap + foot_h,
                                  restarting ? "RESTARTING" : installed ? "UPDATE INSTALLED" : install_failed ? "COULD NOT INSTALL" : failed ? "DOWNLOAD FAILED"
-                                 : going ? "INSTALLING UPDATE" : "UPDATE AVAILABLE");
+                                 : going ? "INSTALLING UPDATE" : "ANIMATOR STUDIO UPDATE");
     const float x = a.x + 30 * k;
     float y = a.y + 92 * k;
     y += paragraph(d, f.bold, 21 * k, ImVec2(x, y), w, white, headline) + 2 * k;
@@ -12334,6 +12347,22 @@ void update_card(ImDrawList* d, const Fonts& f, ImVec2 display) {
         if (action(d, f, "##updateagain", left_button, ImVec2(bw, bh), "TRY AGAIN", Look::blue)) up::download();
         if (action(d, f, "##updateclose", right_button, ImVec2(bw, bh), "CLOSE", Look::ghost)) up::close_popup();
     }
+}
+// ReSkate's launcher is set to put base ReSkate back over the studio (studio_launcher_guard.h).
+void launcher_card(ImDrawList* d, const Fonts& f, ImVec2 display) {
+    namespace guard = studio::launcher_guard;
+    const float k = f.k, card_w = std::min(860 * k, display.x - 40 * k), w = card_w - 60 * k, bh = 50 * k, bw = 260 * k;
+    const auto why = guard::error();
+    const std::string say = why.empty() ? std::string(guard::reason)
+                                        : "It did not work: " + studio::update::as_sentence(why) +
+                                              " In the launcher, open Settings and turn \"Install ReSkate updates\" off.";
+    const float say_h = sharp(f.bold, 18 * k)->CalcTextSizeA(18 * k, FLT_MAX, w, say.c_str()).y;
+    const auto [a, b] = card_box(d, f, display, 860 * k, 92 * k + say_h + 30 * k + bh + 26 * k, guard::title);
+    paragraph(d, f.bold, 18 * k, ImVec2(a.x + 30 * k, a.y + 92 * k), w, white, say);
+    const float row = b.y - 26 * k - bh;
+    if (action(d, f, "##launcherkeep", ImVec2(b.x - 30 * k - bw, row), ImVec2(bw, bh), "KEEP THE STUDIO", Look::blue)) guard::keep_studio();
+    if (action(d, f, "##launchernotnow", ImVec2(b.x - 30 * k - 2 * bw - 14 * k, row), ImVec2(bw, bh), "NOT NOW", Look::ghost)) guard::not_now();
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) guard::not_now();
 }
 // REPORT A BUG: which trick (the last ones done; the one before the newest MARK picked), what looked wrong, and a line of
 // the player's own, then SAVE REPORT writes them at the top of the report's report.txt with the last 25 seconds of play.
@@ -12485,6 +12514,7 @@ void draw_cards(const Fonts& f, const studio::View& v, ImVec2 display) {
     else if (u.save_card) save_card(d, f, v, display);
     else if (v.loop_offer) loop_card(d, f, v, display);
     else if (!v.test_returned.empty()) test_card(d, f, v, display);
+    else if (studio::launcher_guard::card_wanted()) launcher_card(d, f, display);
     else if (studio::update::popup_wanted()) update_card(d, f, display);
     else if (!v.guide_seen) guide_card(d, f, v, display);
     end_card();

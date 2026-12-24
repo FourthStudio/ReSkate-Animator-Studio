@@ -517,6 +517,11 @@ if(DINGOSDK_BUILD_ANIMATION_STUDIO_TESTS)
     target_include_directories(dingosdk_studio_settings_file_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(dingosdk_studio_settings_file_tests PRIVATE dingosdk_json)
     add_test(NAME studio_settings_file COMMAND dingosdk_studio_settings_file_tests)
+    # Which of the studio's releases UPDATE NOW offers, whether main ReSkate is ahead, and what its launcher would put back.
+    add_executable(dingosdk_studio_update_release_tests Extension/AnimationStudio/Test/studio_update_release_tests.cpp)
+    target_include_directories(dingosdk_studio_update_release_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(dingosdk_studio_update_release_tests PRIVATE dingosdk_json)
+    add_test(NAME studio_update_release COMMAND dingosdk_studio_update_release_tests)
     # The settings rows the studio and the ReSkate menu both draw, with the studio's setters stood in for.
     add_executable(dingosdk_studio_settings_rows_tests Extension/AnimationStudio/Test/studio_settings_rows_tests.cpp
         Extension/AnimationStudio/studio_settings_rows.cpp)

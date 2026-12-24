@@ -1,11 +1,13 @@
 #include "studio_update.h"
 #include "studio_update_files.h"
+#include "studio_update_release.h"
 #include "anim_studio.h"
 #include "reskate_version.h"
 #include "Engine/Core/Json/json.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Platform/launcher_support.h"
 #include "Engine/Vfs/https_download.h"
+#include "Extension/News/patch_notes.h"
 #include "Extension/Profile/local_profile_runtime.h"
 #include "Extension/UI/Overlay/overlay.h"
 #include <Windows.h>
@@ -27,9 +29,11 @@ namespace {
 using logging::Channel;
 using logging::Level;
 constexpr const wchar_t* agent = L"ReSkate Animator Studio";
-// The studio's own releases: the newest that is not a pre-release.
+// The studio's own releases: the newest that is not a pre-release, and the list with the pre-releases in it.
 constexpr std::wstring_view latest_url = L"https://api.github.com/repos/FourthStudio/ReSkate-Animator-Studio/releases/latest";
+constexpr std::wstring_view list_url = L"https://api.github.com/repos/FourthStudio/ReSkate-Animator-Studio/releases?per_page=20";
 constexpr const char* saved_checking = "AnimatorStudio.CheckUpdates";
+constexpr const char* saved_prereleases = "AnimatorStudio.TestPreReleases";
 constexpr std::uint64_t most_dll_bytes = 256ull * 1024 * 1024;
 // While the game stays open it looks again: every hour (a quarter of an hour after a look that failed), and on opening the
 // studio when the last look is over ten minutes old. Looked for only at the start, players who kept the game open all
@@ -44,6 +48,7 @@ struct Shared {
     std::uint64_t dll_size{};                 // its size as GitHub gives it, 0 not given
     std::chrono::steady_clock::time_point restart_asked;
     std::atomic<bool> loaded{}, checking{true}, dirty{}, started{}, busy{}, popup_closed{};
+    std::atomic<bool> prereleases{}, choice_changed{}; // Test pre-releases, and that it was switched since the last look
     https::Watch watch;
     std::chrono::steady_clock::time_point looked_at{}; // when the last look ended (guarded by mutex)
     bool looked{}, open_before{};                     // a look has ended; the studio was open at the last tick
@@ -60,26 +65,6 @@ std::string running_version_of_build() {
 }
 // Only the Animator Studio's own builds ask its releases (a ReSkate release or another mod has its own).
 bool ours() noexcept { return reskate_modified_build && reskate_mod_id == "AnimatorStudio" && !running_version_of_build().empty(); }
-
-std::vector<int> numbers(std::string_view v) {
-    while (!v.empty() && (v.front() == 'v' || v.front() == 'V')) v.remove_prefix(1);
-    v = v.substr(0, std::min(v.find('+'), v.find('-')));
-    std::vector<int> out;
-    int at = 0;
-    bool any = false;
-    for (const char c : v) {
-        if (std::isdigit(static_cast<unsigned char>(c))) {
-            at = std::min(at * 10 + (c - '0'), 1'000'000);
-            any = true;
-        } else if (c == '.') {
-            out.push_back(at);
-            at = 0;
-            any = false;
-        } else break;
-    }
-    if (any || !out.empty()) out.push_back(at);
-    return out;
-}
 
 std::string lower_hex(std::string_view text) {
     std::string out;
@@ -199,8 +184,9 @@ void run_check_once() {
         st.error.clear();
         st.running = running_version_of_build();
     });
+    const bool prereleases = s.prereleases.load();
     https::Download result;
-    const auto text = https::get_text(latest_url, 2 * 1024 * 1024, 20, agent, &result);
+    const auto text = https::get_text(prereleases ? list_url : latest_url, 4 * 1024 * 1024, 20, agent, &result);
     if (!text) {
         const std::string why = result.http_status ? std::format("GitHub answered {}", result.http_status)
                                                    : std::format("no connection to GitHub ({})", result.error);
@@ -209,50 +195,36 @@ void run_check_once() {
         return;
     }
     try {
-        const auto j = Json::parse(*text);
-        const auto field = [&](const char* key) { return j.contains(key) && j[key].is_string() ? j[key].string() : std::string{}; };
-        const auto tag = field("tag_name");
-        std::string dll_url, digest, sum_url;
-        std::uint64_t size = 0;
-        if (j.contains("assets") && j["assets"].is_array()) {
-            const auto& assets = j["assets"];
-            for (std::size_t i = 0; i < assets.size(); ++i) {
-                const auto& a = assets[i];
-                const auto name = a.contains("name") && a["name"].is_string() ? a["name"].string() : std::string{};
-                const auto url = a.contains("browser_download_url") && a["browser_download_url"].is_string() ? a["browser_download_url"].string()
-                                                                                                             : std::string{};
-                if (name == "ReSkate.dll") {
-                    dll_url = url;
-                    if (a.contains("digest") && a["digest"].is_string()) digest = lower_hex(a["digest"].string());
-                    try {
-                        const auto bytes = a.value("size", 0.0);
-                        if (bytes > 0 && bytes < static_cast<double>(most_dll_bytes)) size = static_cast<std::uint64_t>(bytes);
-                    } catch (...) {}
-                }
-                if (name == "ReSkate.dll.sha256") sum_url = url;
-            }
+        const auto answer = Json::parse(*text);
+        const auto found = prereleases ? newest_release(answer) : std::optional(read_release(answer));
+        if (!found) {
+            set([](State& st) { st.step = Step::failed; st.error = "none of the newest releases has a ReSkate.dll"; });
+            return;
         }
-        const bool is_newer = !tag.empty() && newer(tag, running_version_of_build()) && !dll_url.empty();
+        const Release& release = *found;
+        const auto& tag = release.tag;
+        const bool is_newer = !tag.empty() && newer(tag, running_version_of_build()) && !release.dll_url.empty();
         // Whether it can go in where ReSkate runs from, said with the offer rather than after the download.
         const auto dll = own_dll();
         const bool writable = dll.empty() || files::writable(dll.parent_path());
         {
             std::lock_guard lock(s.mutex);
-            s.dll_url = dll_url;
-            s.dll_digest = digest;
-            s.sum_url = sum_url;
-            s.dll_size = size;
+            s.dll_url = release.dll_url;
+            s.dll_digest = lower_hex(release.dll_digest);
+            s.sum_url = release.sum_url;
+            s.dll_size = release.dll_size < most_dll_bytes ? release.dll_size : 0;
             auto& st = s.state;
             st.latest = tag;
-            st.title = field("name");
-            st.notes = field("body");
-            st.page = field("html_url");
+            st.prerelease = release.prerelease;
+            st.title = release.title;
+            st.notes = release.notes;
+            st.page = release.page;
             st.installed_to = dll;
             st.folder_writable = writable;
             st.step = is_newer ? Step::newer : Step::current;
         }
-        logging::log(Level::info, Channel::runtime, "Animator Studio update check: running {}, newest release {}{}", running_version_of_build(), tag,
-                     is_newer ? " (newer)" : "");
+        logging::log(Level::info, Channel::runtime, "Animator Studio update check: running {}, newest {} {}{}", running_version_of_build(),
+                     release.prerelease ? "pre-release" : "release", tag, is_newer ? " (newer)" : "");
         bool tell = false;
         if (is_newer) {
             std::lock_guard lock(s.mutex);
@@ -260,7 +232,7 @@ void run_check_once() {
             s.said = tag;
         }
         if (tell)
-            overlay::notify(overlay::NoticeLevel::info, "Animator Studio " + tag + " is out",
+            overlay::notify(overlay::NoticeLevel::info, "Animator Studio " + tag + (release.prerelease ? " pre-release is out" : " is out"),
                             "You have " + running_version_of_build() + ". Open the studio (F8) to see what is new and update in one click.");
     } catch (...) {
         set([](State& st) { st.step = Step::failed; st.error = "GitHub's answer could not be read"; });
@@ -395,9 +367,13 @@ void tick() noexcept {
     try {
         if (!s.loaded.load() && profile_runtime::local_profile_store_ready()) {
             if (const auto on = profile_runtime::local_preference(saved_checking)) s.checking.store(*on);
+            if (const auto on = profile_runtime::local_preference(saved_prereleases)) s.prereleases.store(*on);
             s.loaded.store(true);
         }
-        if (s.loaded.load() && s.dirty.exchange(false)) profile_runtime::set_local_preference(saved_checking, s.checking.load());
+        if (s.loaded.load() && s.dirty.exchange(false)) {
+            profile_runtime::set_local_preference(saved_checking, s.checking.load());
+            profile_runtime::set_local_preference(saved_prereleases, s.prereleases.load());
+        }
         if (s.loaded.load() && s.checking.load() && !s.started.exchange(true)) start_thread(&run_check);
         // Again while the game stays open (look_again_every): only from a look that found nothing newer or failed - one that
         // found an update has offered it, and the download and install steps keep their own state.
@@ -412,6 +388,16 @@ void tick() noexcept {
                 const auto since = std::chrono::steady_clock::now() - s.looked_at;
                 again = since >= (s.state.step == Step::failed ? look_again_after_failing : look_again_every) ||
                         (opened && since >= look_again_on_opening);
+            }
+        }
+        // Test pre-releases was switched: looked for again now, once a look or a download that is going has ended. An update
+        // already installed stays.
+        if (s.loaded.load() && s.choice_changed.load() && !s.busy.load()) {
+            s.choice_changed.store(false);
+            const auto step = state().step;
+            if (step != Step::installed && step != Step::restarting) {
+                s.started.store(true);
+                again = true;
             }
         }
         if (again) start_thread(&run_check);
@@ -533,24 +519,29 @@ std::string reskate_base() noexcept {
         return {};
     }
 }
+MainReSkate main_reskate() noexcept {
+    try {
+        if (!ours()) return {};
+        const auto notes = news::patch_notes();
+        if (!notes || notes->releases.empty()) return {};
+        std::vector<std::string> versions;
+        for (const auto& release : notes->releases) versions.push_back(news::release_version(release));
+        return {versions.front(), reskate_is_ahead(reskate_base(), versions)};
+    } catch (...) {
+        return {};
+    }
+}
 bool available() noexcept { return ours(); }
 bool checking() noexcept { return shared().checking.load(); }
 void set_checking(bool on) noexcept {
     shared().checking.store(on);
     shared().dirty.store(true);
 }
-
-bool newer(std::string_view a, std::string_view b) noexcept {
-    try {
-        const auto x = numbers(a), y = numbers(b);
-        if (x.empty() || y.empty()) return false;
-        for (std::size_t i = 0; i < std::max(x.size(), y.size()); ++i) {
-            const int p = i < x.size() ? x[i] : 0, q = i < y.size() ? y[i] : 0;
-            if (p != q) return p > q;
-        }
-        return false;
-    } catch (...) {
-        return false;
-    }
+bool testing_prereleases() noexcept { return shared().prereleases.load(); }
+void set_testing_prereleases(bool on) noexcept {
+    auto& s = shared();
+    if (s.prereleases.exchange(on) == on) return;
+    s.dirty.store(true);
+    s.choice_changed.store(true);
 }
 }
